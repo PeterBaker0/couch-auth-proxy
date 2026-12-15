@@ -73,6 +73,7 @@ type Doc = Record<string, unknown> & { _id: string; _rev?: string };
 
 const suiteId = Date.now().toString(36);
 const DB = `perfacl-${suiteId}`;
+const DIRECT_SYNC_DB = `perfacl-dirsync-${suiteId}`;
 
 const CLIENTS = Math.max(1, Number(process.env.PERF_CLIENTS ?? 8));
 const SEED_DOCS = Math.max(40, Number(process.env.PERF_SEED_DOCS ?? 400));
@@ -142,7 +143,11 @@ function aclPattern(i: number, owner: Principal): Record<string, unknown> {
   }
 }
 
-async function seedCorpus(): Promise<string[]> {
+async function seedCorpus(
+  targetDb = DB,
+  baseUrl = PROXY,
+  waitProxyReadable = true,
+): Promise<string[]> {
   const ids: string[] = [];
   const batchSize = 50;
   for (let start = 0; start < SEED_DOCS; start += batchSize) {
@@ -160,7 +165,7 @@ async function seedCorpus(): Promise<string[]> {
       });
     }
     // Use admin bulk for fast seed; ACL cache catches up via follower.
-    const res = await fetch(`${PROXY}/${DB}/_bulk_docs`, {
+    const res = await fetch(`${baseUrl}/${targetDb}/_bulk_docs`, {
       method: "POST",
       headers: { ...adminHeaders(), "Content-Type": "application/json" },
       body: JSON.stringify({ docs }),
@@ -170,18 +175,20 @@ async function seedCorpus(): Promise<string[]> {
     }
   }
 
-  // Wait until a non-admin pull surface is ready for an open doc.
-  const openId = ids.find((_, i) => i % 6 === 5) ?? ids[0]!;
-  await waitUntil(
-    `perf seed readable ${openId}`,
-    async () => {
-      const res = await fetch(`${PROXY}/${DB}/${encodeURIComponent(openId)}`, {
-        headers: authHeaders("jwt", principals[0]!.jwt),
-      });
-      return res.status === 200;
-    },
-    60_000,
-  );
+  if (waitProxyReadable) {
+    // Wait until a non-admin pull surface is ready for an open doc.
+    const openId = ids.find((_, i) => i % 6 === 5) ?? ids[0]!;
+    await waitUntil(
+      `perf seed readable ${openId}`,
+      async () => {
+        const res = await fetch(`${PROXY}/${targetDb}/${encodeURIComponent(openId)}`, {
+          headers: authHeaders("jwt", principals[0]!.jwt),
+        });
+        return res.status === 200;
+      },
+      60_000,
+    );
+  }
   return ids;
 }
 
@@ -249,15 +256,20 @@ async function runHttpPhase(
   return report;
 }
 
-async function runSyncPhase(): Promise<RateReport> {
+async function runSyncPhase(
+  baseUrl: string,
+  tag: string,
+  label: string,
+  targetDb = DB,
+): Promise<RateReport> {
   const counter = new OpCounter();
   const latency = new LatencyTracker();
 
   // Warm ACL path once so measured rounds are steady-state.
   {
     const warm = principals[0]!;
-    const local = trackLocal("warmup");
-    const remote = trackRemote(remoteWithJwt(PROXY, DB, warm.jwt));
+    const local = trackLocal(`warmup-${tag}`);
+    const remote = trackRemote(remoteWithJwt(baseUrl, targetDb, warm.jwt));
     await local.replicate.from(remote);
   }
 
@@ -267,8 +279,8 @@ async function runSyncPhase(): Promise<RateReport> {
   await Promise.all(
     Array.from({ length: CLIENTS }, async (_, clientIdx) => {
       const principal = principals[clientIdx % principals.length]!;
-      const local = trackLocal(`client-${clientIdx}`);
-      const remote = trackRemote(remoteWithJwt(PROXY, DB, principal.jwt));
+      const local = trackLocal(`client-${tag}-${clientIdx}`);
+      const remote = trackRemote(remoteWithJwt(baseUrl, targetDb, principal.jwt));
 
       for (let round = 0; round < ROUNDS; round++) {
         // Pull (ACL-filtered _changes / _bulk_get)
@@ -287,7 +299,7 @@ async function runSyncPhase(): Promise<RateReport> {
         // Local creates + updates (push challenges write ACL / VDU)
         const createdIds: string[] = [];
         for (let d = 0; d < DOCS_PER_ROUND; d++) {
-          const id = `c${clientIdx}-r${round}-d${d}-${suiteId}`;
+          const id = `c${clientIdx}-${tag}-r${round}-d${d}-${suiteId}`;
           createdIds.push(id);
           await local.put({
             _id: id,
@@ -338,11 +350,15 @@ async function runSyncPhase(): Promise<RateReport> {
   );
 
   const report = rateReport(counter, latency, performance.now() - t0);
-  console.log(`\n${formatRate(report, "proxy PouchDB sync load (ACL)")}\n`);
+  console.log(`\n${formatRate(report, label)}\n`);
   return report;
 }
 
-async function runBulkGetPhase(seedIds: string[]): Promise<RateReport> {
+async function runBulkGetPhase(
+  baseUrl: string,
+  seedIds: string[],
+  label: string,
+): Promise<RateReport> {
   const counter = new OpCounter();
   const latency = new LatencyTracker();
   const chunk = 25;
@@ -354,7 +370,7 @@ async function runBulkGetPhase(seedIds: string[]): Promise<RateReport> {
       for (let offset = 0; offset < seedIds.length; offset += chunk) {
         const docs = seedIds.slice(offset, offset + chunk).map((id) => ({ id }));
         const { value, ms } = await timed(async () => {
-          const res = await fetch(`${PROXY}/${DB}/_bulk_get`, {
+          const res = await fetch(`${baseUrl}/${DB}/_bulk_get`, {
             method: "POST",
             headers: {
               ...authHeaders("jwt", p.jwt),
@@ -377,8 +393,217 @@ async function runBulkGetPhase(seedIds: string[]): Promise<RateReport> {
   );
 
   const report = rateReport(counter, latency, performance.now() - t0);
-  console.log(`\n${formatRate(report, "proxy _bulk_get ACL filter")}\n`);
+  console.log(`\n${formatRate(report, label)}\n`);
   return report;
+}
+
+async function runHttpReadPhase(
+  baseUrl: string,
+  seedIds: string[],
+  label: string,
+): Promise<RateReport> {
+  const counter = new OpCounter();
+  const latency = new LatencyTracker();
+  const t0 = performance.now();
+  await Promise.all(
+    Array.from({ length: CLIENTS }, async (_, clientIdx) => {
+      const p = principals[clientIdx % principals.length]!;
+      const headers = authHeaders("jwt", p.jwt);
+      for (let i = 0; i < HTTP_OPS; i++) {
+        const id = seedIds[(clientIdx * HTTP_OPS + i) % seedIds.length]!;
+        const { ms } = await timed(async () => {
+          const res = await fetch(`${baseUrl}/${DB}/${encodeURIComponent(id)}`, { headers });
+          await res.arrayBuffer();
+          if (res.status === 200) counter.add({ ops: 1, docsRead: 1 });
+          else if (res.status === 404) counter.add({ ops: 1 });
+          else counter.add({ ops: 1, errors: 1 });
+        });
+        latency.record(ms);
+      }
+    }),
+  );
+  const report = rateReport(counter, latency, performance.now() - t0);
+  console.log(`\n${formatRate(report, label)}\n`);
+  return report;
+}
+
+async function runHttpCreatePhase(
+  baseUrl: string,
+  tag: string,
+  label: string,
+): Promise<RateReport> {
+  const opsPerClient = Math.max(10, Math.floor(HTTP_OPS / 2));
+  const counter = new OpCounter();
+  const latency = new LatencyTracker();
+  const t0 = performance.now();
+  await Promise.all(
+    Array.from({ length: CLIENTS }, async (_, clientIdx) => {
+      const p = principals[clientIdx % principals.length]!;
+      const headers = {
+        ...authHeaders("jwt", p.jwt),
+        "Content-Type": "application/json",
+      };
+      for (let i = 0; i < opsPerClient; i++) {
+        const id = `create-${tag}-${p.name}-${clientIdx}-${i}-${suiteId}`;
+        const { ms } = await timed(async () => {
+          const res = await fetch(`${baseUrl}/${DB}/${encodeURIComponent(id)}`, {
+            method: "PUT",
+            headers,
+            body: JSON.stringify({
+              _id: id,
+              "acl:creator": p.name,
+              kind: "http-create",
+              body: `c-${i}`,
+            }),
+          });
+          await res.arrayBuffer();
+          if (res.ok) counter.add({ ops: 1, docsWritten: 1 });
+          else counter.add({ ops: 1, errors: 1 });
+        });
+        latency.record(ms);
+      }
+    }),
+  );
+  const report = rateReport(counter, latency, performance.now() - t0);
+  console.log(`\n${formatRate(report, label)}\n`);
+  return report;
+}
+
+async function runHttpUpdatePhase(
+  baseUrl: string,
+  tag: string,
+  label: string,
+): Promise<RateReport> {
+  const opsPerClient = Math.max(10, Math.floor(HTTP_OPS / 2));
+  // Pre-create one owned doc per client so every op is a warm-cache update.
+  const targetDocs: Array<{ id: string; rev: string }> = [];
+  for (let clientIdx = 0; clientIdx < CLIENTS; clientIdx++) {
+    const p = principals[clientIdx % principals.length]!;
+    const id = `upd-${tag}-${p.name}-${clientIdx}-${suiteId}`;
+    const res = await fetch(`${PROXY}/${DB}/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      headers: { ...authHeaders("jwt", p.jwt), "Content-Type": "application/json" },
+      body: JSON.stringify({ _id: id, "acl:creator": p.name, kind: "http-update", n: 0 }),
+    });
+    const body = (await res.json()) as { rev?: string };
+    targetDocs.push({ id, rev: body.rev ?? "" });
+  }
+
+  const counter = new OpCounter();
+  const latency = new LatencyTracker();
+  const t0 = performance.now();
+  await Promise.all(
+    Array.from({ length: CLIENTS }, async (_, clientIdx) => {
+      const p = principals[clientIdx % principals.length]!;
+      const headers = {
+        ...authHeaders("jwt", p.jwt),
+        "Content-Type": "application/json",
+      };
+      let { id, rev } = targetDocs[clientIdx]!;
+      for (let i = 1; i <= opsPerClient; i++) {
+        const { ms } = await timed(async () => {
+          const res = await fetch(`${baseUrl}/${DB}/${encodeURIComponent(id)}`, {
+            method: "PUT",
+            headers,
+            body: JSON.stringify({
+              _id: id,
+              _rev: rev,
+              "acl:creator": p.name,
+              kind: "http-update",
+              n: i,
+            }),
+          });
+          if (!res.ok) {
+            await res.arrayBuffer();
+            counter.add({ ops: 1, errors: 1 });
+            return;
+          }
+          const body = (await res.json()) as { rev?: string };
+          if (body.rev) rev = body.rev;
+          counter.add({ ops: 1, docsWritten: 1 });
+        });
+        latency.record(ms);
+      }
+    }),
+  );
+  const report = rateReport(counter, latency, performance.now() - t0);
+  console.log(`\n${formatRate(report, label)}\n`);
+  return report;
+}
+
+async function runAllDocsPhase(baseUrl: string, label: string): Promise<RateReport> {
+  const opsPerClient = Math.max(8, Math.floor(HTTP_OPS / 4));
+  const counter = new OpCounter();
+  const latency = new LatencyTracker();
+  const t0 = performance.now();
+  await Promise.all(
+    Array.from({ length: CLIENTS }, async (_, clientIdx) => {
+      const p = principals[clientIdx % principals.length]!;
+      const headers = authHeaders("jwt", p.jwt);
+      for (let i = 0; i < opsPerClient; i++) {
+        const { ms } = await timed(async () => {
+          const res = await fetch(
+            `${baseUrl}/${DB}/_all_docs?limit=100&startkey=${encodeURIComponent(JSON.stringify(`seed-${suiteId}-`))}`,
+            { headers },
+          );
+          if (!res.ok) {
+            await res.arrayBuffer();
+            counter.add({ ops: 1, errors: 1 });
+            return;
+          }
+          const body = (await res.json()) as { rows?: unknown[] };
+          counter.add({ ops: 1, docsRead: body.rows?.length ?? 0 });
+        });
+        latency.record(ms);
+      }
+    }),
+  );
+  const report = rateReport(counter, latency, performance.now() - t0);
+  console.log(`\n${formatRate(report, label)}\n`);
+  return report;
+}
+
+async function runChangesPhase(baseUrl: string, label: string): Promise<RateReport> {
+  const opsPerClient = Math.max(8, Math.floor(HTTP_OPS / 4));
+  const counter = new OpCounter();
+  const latency = new LatencyTracker();
+  const t0 = performance.now();
+  await Promise.all(
+    Array.from({ length: CLIENTS }, async (_, clientIdx) => {
+      const p = principals[clientIdx % principals.length]!;
+      const headers = authHeaders("jwt", p.jwt);
+      for (let i = 0; i < opsPerClient; i++) {
+        const { ms } = await timed(async () => {
+          const res = await fetch(`${baseUrl}/${DB}/_changes?limit=100`, { headers });
+          if (!res.ok) {
+            await res.arrayBuffer();
+            counter.add({ ops: 1, errors: 1 });
+            return;
+          }
+          const body = (await res.json()) as { results?: unknown[] };
+          counter.add({ ops: 1, docsRead: body.results?.length ?? 0 });
+        });
+        latency.record(ms);
+      }
+    }),
+  );
+  const report = rateReport(counter, latency, performance.now() - t0);
+  console.log(`\n${formatRate(report, label)}\n`);
+  return report;
+}
+
+function comparePair(proxy: RateReport, direct: RateReport) {
+  const ratio = proxy.opsPerSec / Math.max(direct.opsPerSec, 1e-9);
+  return {
+    proxyOpsPerSec: proxy.opsPerSec,
+    directOpsPerSec: direct.opsPerSec,
+    proxyOverDirectRatio: ratio,
+    overheadPct: (1 - ratio) * 100,
+    proxyP50Ms: proxy.latency.p50Ms,
+    directP50Ms: direct.latency.p50Ms,
+    proxyMeanMs: proxy.latency.meanMs,
+    directMeanMs: direct.latency.meanMs,
+  };
 }
 
 async function directCouchReachable(): Promise<boolean> {
@@ -454,12 +679,15 @@ describe("ACL performance harness", () => {
     await fetch(`${PROXY}/${DB}`, { method: "DELETE", headers: adminHeaders() }).catch(
       () => undefined,
     );
+    await fetch(`${DIRECT}/${DIRECT_SYNC_DB}`, { method: "DELETE", headers: adminHeaders() }).catch(
+      () => undefined,
+    );
   });
 
   it("measures concurrent PouchDB sync ops/sec under ACL", async () => {
     let sync!: RateReport;
     const snap = await measureServerProfile("server profile — PouchDB sync phase", async () => {
-      sync = await runSyncPhase();
+      sync = await runSyncPhase(PROXY, "proxy", "proxy PouchDB sync load (ACL)");
     });
     if (snap) profiles.sync = snap;
     reports.sync = sync;
@@ -482,12 +710,61 @@ describe("ACL performance harness", () => {
   it("measures _bulk_get ACL filtering throughput", async () => {
     let bulk!: RateReport;
     const snap = await measureServerProfile("server profile — _bulk_get phase", async () => {
-      bulk = await runBulkGetPhase(seedIds);
+      bulk = await runBulkGetPhase(PROXY, seedIds, "proxy _bulk_get ACL filter");
     });
     if (snap) profiles.bulkGet = snap;
     reports.bulkGet = bulk;
     expect(bulk.errorRate).toBeLessThan(0.05);
     expect(bulk.opsPerSec).toBeGreaterThan(0);
+  });
+
+  it("measures isolated workload breakdown (read, create, update, _all_docs, _changes)", async () => {
+    let httpRead!: RateReport;
+    const snapRead = await measureServerProfile("server profile — HTTP read phase", async () => {
+      httpRead = await runHttpReadPhase(PROXY, seedIds, "proxy HTTP read-only (ACL)");
+    });
+    if (snapRead) profiles.httpRead = snapRead;
+    reports.httpReadProxy = httpRead;
+
+    let httpCreate!: RateReport;
+    const snapCreate = await measureServerProfile(
+      "server profile — HTTP create phase",
+      async () => {
+        httpCreate = await runHttpCreatePhase(PROXY, "proxy", "proxy HTTP create-only (ACL)");
+      },
+    );
+    if (snapCreate) profiles.httpCreate = snapCreate;
+    reports.httpCreateProxy = httpCreate;
+
+    let httpUpdate!: RateReport;
+    const snapUpdate = await measureServerProfile(
+      "server profile — HTTP update phase",
+      async () => {
+        httpUpdate = await runHttpUpdatePhase(PROXY, "proxy", "proxy HTTP update-only (ACL)");
+      },
+    );
+    if (snapUpdate) profiles.httpUpdate = snapUpdate;
+    reports.httpUpdateProxy = httpUpdate;
+
+    let allDocs!: RateReport;
+    const snapAllDocs = await measureServerProfile("server profile — _all_docs phase", async () => {
+      allDocs = await runAllDocsPhase(PROXY, "proxy _all_docs (ACL)");
+    });
+    if (snapAllDocs) profiles.allDocs = snapAllDocs;
+    reports.allDocsProxy = allDocs;
+
+    let changes!: RateReport;
+    const snapChanges = await measureServerProfile("server profile — _changes phase", async () => {
+      changes = await runChangesPhase(PROXY, "proxy _changes normal (ACL)");
+    });
+    if (snapChanges) profiles.changes = snapChanges;
+    reports.changesProxy = changes;
+
+    expect(httpRead.errorRate).toBeLessThan(0.05);
+    expect(httpCreate.errorRate).toBeLessThan(0.05);
+    expect(httpUpdate.errorRate).toBeLessThan(0.05);
+    expect(allDocs.errorRate).toBeLessThan(0.05);
+    expect(changes.errorRate).toBeLessThan(0.05);
   });
 
   it("compares proxy HTTP vs direct Couch when available", async () => {
@@ -502,26 +779,73 @@ describe("ACL performance harness", () => {
 
     // Mirror DB on direct Couch is the same DB — clients talk past the proxy.
     const directHttp = await runHttpPhase(DIRECT, seedIds, "direct Couch HTTP r/w (no proxy ACL)");
+    const directRead = await runHttpReadPhase(DIRECT, seedIds, "direct Couch HTTP read-only");
+    const directCreate = await runHttpCreatePhase(
+      DIRECT,
+      "direct",
+      "direct Couch HTTP create-only",
+    );
+    const directUpdate = await runHttpUpdatePhase(
+      DIRECT,
+      "direct",
+      "direct Couch HTTP update-only",
+    );
+    const directBulkGet = await runBulkGetPhase(DIRECT, seedIds, "direct Couch _bulk_get");
+    const directAllDocs = await runAllDocsPhase(DIRECT, "direct Couch _all_docs");
+    const directChanges = await runChangesPhase(DIRECT, "direct Couch _changes normal");
+    // Give direct PouchDB sync its own identically-seeded DB (same SEED_DOCS count)
+    // so sync comparison isn't skewed by docs written during earlier HTTP phases.
+    await fetch(`${DIRECT}/${DIRECT_SYNC_DB}`, { method: "PUT", headers: adminHeaders() });
+    await fetch(`${DIRECT}/${DIRECT_SYNC_DB}/_security`, {
+      method: "PUT",
+      headers: { ...adminHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({
+        admins: { names: [], roles: ["_admin"] },
+        members: { names: ["alice", "bob", "carol", "dave"], roles: ["readers", "writers"] },
+      }),
+    });
+    await seedCorpus(DIRECT_SYNC_DB, DIRECT, false);
+    const directSync = await runSyncPhase(
+      DIRECT,
+      "direct",
+      "direct Couch PouchDB sync",
+      DIRECT_SYNC_DB,
+    );
+
     reports.httpDirect = directHttp;
-    const proxyHttp = reports.httpProxy as RateReport;
-    const ratio = proxyHttp.opsPerSec / Math.max(directHttp.opsPerSec, 1e-9);
-    const compare = {
-      proxyOpsPerSec: proxyHttp.opsPerSec,
-      directOpsPerSec: directHttp.opsPerSec,
-      proxyOverDirectRatio: ratio,
-      overheadPct: (1 - ratio) * 100,
+    reports.httpReadDirect = directRead;
+    reports.httpCreateDirect = directCreate;
+    reports.httpUpdateDirect = directUpdate;
+    reports.bulkGetDirect = directBulkGet;
+    reports.allDocsDirect = directAllDocs;
+    reports.changesDirect = directChanges;
+    reports.syncDirect = directSync;
+
+    const compare = comparePair(reports.httpProxy as RateReport, directHttp);
+    const breakdown = {
+      httpMixed: compare,
+      httpRead: comparePair(reports.httpReadProxy as RateReport, directRead),
+      httpCreate: comparePair(reports.httpCreateProxy as RateReport, directCreate),
+      httpUpdate: comparePair(reports.httpUpdateProxy as RateReport, directUpdate),
+      bulkGet: comparePair(reports.bulkGet as RateReport, directBulkGet),
+      allDocs: comparePair(reports.allDocsProxy as RateReport, directAllDocs),
+      changes: comparePair(reports.changesProxy as RateReport, directChanges),
+      pouchSync: comparePair(reports.sync as RateReport, directSync),
     };
     reports.directCompare = compare;
-    console.log(
-      [
-        "=== proxy vs direct Couch (HTTP r/w) ===",
-        `proxy_ops_per_sec:  ${compare.proxyOpsPerSec.toFixed(2)}`,
-        `direct_ops_per_sec: ${compare.directOpsPerSec.toFixed(2)}`,
-        `proxy/direct ratio: ${compare.proxyOverDirectRatio.toFixed(3)}`,
-        `overhead_pct:       ${compare.overheadPct.toFixed(1)}%`,
-        "",
-      ].join("\n"),
-    );
+    reports.directCompareBreakdown = breakdown;
+
+    const tableLines = [
+      "=== proxy vs direct Couch (ALL WORKLOADS) ===",
+      "workload       proxy_ops/s  direct_ops/s  ratio   overhead   proxy_p50  direct_p50",
+    ];
+    for (const [name, c] of Object.entries(breakdown)) {
+      tableLines.push(
+        `${name.padEnd(14)} ${c.proxyOpsPerSec.toFixed(1).padStart(11)}  ${c.directOpsPerSec.toFixed(1).padStart(12)}  ${c.proxyOverDirectRatio.toFixed(3)}  ${`${c.overheadPct.toFixed(1)}%`.padStart(8)}   ${`${c.proxyP50Ms.toFixed(1)}ms`.padStart(9)}  ${`${c.directP50Ms.toFixed(1)}ms`.padStart(10)}`,
+      );
+    }
+    tableLines.push("");
+    console.log(tableLines.join("\n"));
 
     // Soft signal only: ACL proxy should not collapse to a tiny fraction of Couch.
     // Hosts vary; require at least 15% of direct throughput as a fail-closed sanity check.
