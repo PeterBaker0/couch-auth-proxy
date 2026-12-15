@@ -86,7 +86,7 @@ describe("env access policy integration", () => {
         const docRes = await fetch(`${PROXY}/data-app/note1`, {
           method: "PUT",
           headers: { "Content-Type": "application/json", ...admin },
-          body: JSON.stringify({ _id: "note1", type: "note", acl: ["r-readers"] }),
+          body: JSON.stringify({ _id: "note1", type: "note", "acl:r": ["r-readers"] }),
         });
         return [201, 409].includes(docRes.status);
       },

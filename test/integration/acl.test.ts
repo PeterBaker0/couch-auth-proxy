@@ -101,7 +101,7 @@ describe("integration ACL", () => {
     const openId = `open-${suffix}`;
     const put = await putDoc(
       openId,
-      { creator: "alice", body: "hi" },
+      { "acl:creator": "alice", body: "hi" },
       authHeaders("jwt", aliceJwt),
     );
     expect(put.status).toBeGreaterThanOrEqual(200);
@@ -125,7 +125,7 @@ describe("integration ACL", () => {
   it("doc ACL: alice creates, bob reads, carol 404, bob cannot delete", async () => {
     const put = await putDoc(
       docId,
-      { creator: "alice", acl: ["u-bob"], body: "fence?" },
+      { "acl:creator": "alice", "acl:r": ["u-bob"], body: "fence?" },
       authHeaders("jwt", aliceJwt),
     );
     expect(put.ok).toBe(true);
@@ -164,21 +164,21 @@ describe("integration ACL", () => {
     // recreate
     await putDoc(
       docId,
-      { creator: "alice", acl: ["u-bob"], body: "fence?" },
+      { "acl:creator": "alice", "acl:r": ["u-bob"], body: "fence?" },
       authHeaders("jwt", aliceJwt),
     );
     await new Promise((r) => setTimeout(r, 500));
   });
 
-  it("parent inherit: child readable via parent acl", async () => {
+  it("acl:inherit: child readable via parent acl:r", async () => {
     await putDoc(
       docId,
-      { creator: "alice", acl: ["u-bob"], body: "parent" },
+      { "acl:creator": "alice", "acl:r": ["u-bob"], body: "parent" },
       authHeaders("jwt", aliceJwt),
     );
     await putDoc(
       childId,
-      { creator: "alice", parent: docId, body: "child" },
+      { "acl:creator": "alice", "acl:inherit": docId, body: "child" },
       authHeaders("jwt", aliceJwt),
     );
     await new Promise((r) => setTimeout(r, 800));
@@ -186,6 +186,212 @@ describe("integration ACL", () => {
     expect(bobChild.status).toBe(200);
     const carolChild = await getDoc(childId, authHeaders("jwt", carolJwt));
     expect(carolChild.status).toBe(404);
+  });
+
+  describe("acl:rwd integration", () => {
+    it("user token (u-bob / bare bob) and role token (r-writers) grant r/w/d including DELETE and tombstone visibility", async () => {
+      for (const [label, rwd] of [
+        ["prefixed", ["u-bob"]],
+        ["bare", ["bob"]],
+        ["role", ["r-writers"]],
+      ] as const) {
+        const id = `rwd-${label}-${suffix}`;
+        const create = await putDoc(
+          id,
+          { "acl:creator": "alice", "acl:rwd": [...rwd], body: "init" },
+          authHeaders("jwt", aliceJwt),
+        );
+        expect(create.ok, `create ${label}: ${create.status}`).toBe(true);
+
+        await waitUntil(
+          `bob reads ${id}`,
+          async () => (await getDoc(id, authHeaders("jwt", bobJwt))).status === 200,
+          15_000,
+        );
+        expect((await getDoc(id, authHeaders("jwt", carolJwt))).status).toBe(404);
+
+        const got = (await (await getDoc(id, authHeaders("jwt", bobJwt))).json()) as Record<
+          string,
+          unknown
+        >;
+        const updated = await putDoc(
+          id,
+          { ...got, body: `edited-${label}` },
+          authHeaders("jwt", bobJwt),
+        );
+        expect(updated.ok, `update ${label}: ${updated.status} ${await updated.text()}`).toBe(true);
+
+        const afterEdit = (await (await getDoc(id, authHeaders("jwt", bobJwt))).json()) as {
+          _rev: string;
+          body: string;
+        };
+        expect(afterEdit.body).toBe(`edited-${label}`);
+
+        const sinceRes = await fetch(`${PROXY}/${DB}/_changes?since=now&feed=normal&timeout=100`, {
+          headers: authHeaders("jwt", bobJwt),
+        });
+        const since = ((await sinceRes.json()) as { last_seq: string }).last_seq;
+
+        const del = await fetch(`${PROXY}/${DB}/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+          headers: { ...authHeaders("jwt", bobJwt), "If-Match": afterEdit._rev },
+        });
+        expect(del.ok, `delete ${label}: ${del.status} ${await del.text()}`).toBe(true);
+
+        // Prior reader (bob) sees tombstone on _changes; non-reader (carol) does not.
+        await waitUntil(
+          `bob sees tombstone ${id}`,
+          async () => {
+            const ch = await fetch(
+              `${PROXY}/${DB}/_changes?since=${encodeURIComponent(since)}&limit=200`,
+              { headers: authHeaders("jwt", bobJwt) },
+            );
+            if (!ch.ok) return false;
+            const body = (await ch.json()) as {
+              results: Array<{ id: string; deleted?: boolean }>;
+            };
+            return body.results.some((r) => r.id === id && r.deleted === true);
+          },
+          15_000,
+        );
+
+        const carolCh = await fetch(
+          `${PROXY}/${DB}/_changes?since=${encodeURIComponent(since)}&limit=200`,
+          { headers: authHeaders("jwt", carolJwt) },
+        );
+        const carolBody = (await carolCh.json()) as { results: Array<{ id: string }> };
+        expect(carolBody.results.map((r) => r.id)).not.toContain(id);
+      }
+    });
+
+    it("acl:rwd holder may edit acl:r, but cannot edit acl:creator, acl:rwd, acl:rw, or acl:inherit", async () => {
+      const id = `rwd-vdu-${suffix}`;
+      const create = await putDoc(
+        id,
+        {
+          "acl:creator": "alice",
+          "acl:rwd": ["u-bob"],
+          "acl:rw": ["u-alice"],
+          "acl:r": [],
+          "acl:inherit": docId,
+          body: "vdu-check",
+        },
+        authHeaders("jwt", aliceJwt),
+      );
+      expect(create.ok).toBe(true);
+      await waitUntil(
+        `bob reads ${id}`,
+        async () => (await getDoc(id, authHeaders("jwt", bobJwt))).status === 200,
+        15_000,
+      );
+
+      // Allowed: bob edits acl:r to grant carol read
+      const cur = (await (await getDoc(id, authHeaders("jwt", bobJwt))).json()) as Record<
+        string,
+        unknown
+      >;
+      const grantCarol = await putDoc(
+        id,
+        { ...cur, "acl:r": ["u-carol"] },
+        authHeaders("jwt", bobJwt),
+      );
+      expect(grantCarol.ok, `rwd edit acl:r: ${grantCarol.status}`).toBe(true);
+      await waitUntil(
+        `carol reads ${id}`,
+        async () => (await getDoc(id, authHeaders("jwt", carolJwt))).status === 200,
+        15_000,
+      );
+
+      const latest = (await (await getDoc(id, authHeaders("jwt", bobJwt))).json()) as Record<
+        string,
+        unknown
+      >;
+      for (const [label, patch] of [
+        ["acl:creator", { "acl:creator": "bob" }],
+        ["acl:rwd", { "acl:rwd": ["u-bob", "u-carol"] }],
+        ["acl:rw", { "acl:rw": ["u-alice", "u-carol"] }],
+        ["acl:inherit", { "acl:inherit": "other-parent" }],
+      ] as const) {
+        const res = await putDoc(id, { ...latest, ...patch }, authHeaders("jwt", bobJwt));
+        expect(res.status, `rwd denied editing ${label}`).toBe(403);
+      }
+    });
+
+    it("empty acl:rwd: [] disables r-* open fallback and malformed acl:rwd is rejected", async () => {
+      const hiddenId = `rwd-empty-${suffix}`;
+      const create = await putDoc(
+        hiddenId,
+        { "acl:rwd": [], body: "hidden" },
+        authHeaders("jwt", aliceJwt),
+      );
+      expect(create.ok).toBe(true);
+
+      // Wait for cache then verify non-admins cannot read it
+      await new Promise((r) => setTimeout(r, 400));
+      expect((await getDoc(hiddenId, authHeaders("jwt", bobJwt))).status).toBe(404);
+      expect((await getDoc(hiddenId, authHeaders("jwt", carolJwt))).status).toBe(404);
+
+      for (const [tag, bad] of [
+        ["string", "u-bob"],
+        ["empty-el", [""]],
+        ["object", {}],
+      ] as const) {
+        const badRes = await putDoc(
+          `rwd-bad-${tag}-${suffix}`,
+          { "acl:creator": "alice", "acl:rwd": bad },
+          authHeaders("jwt", aliceJwt),
+        );
+        expect(badRes.status, `malformed acl:rwd (${tag})`).toBe(403);
+      }
+    });
+
+    it("acl:rwd is inherited via acl:inherit (including delete)", async () => {
+      const pId = `rwd-parent-${suffix}`;
+      const cId = `rwd-child-${suffix}`;
+      expect(
+        (
+          await putDoc(
+            pId,
+            { "acl:creator": "alice", "acl:rwd": ["r-writers"], body: "parent" },
+            authHeaders("jwt", aliceJwt),
+          )
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await putDoc(
+            cId,
+            { "acl:creator": "alice", "acl:inherit": pId, body: "child" },
+            authHeaders("jwt", aliceJwt),
+          )
+        ).ok,
+      ).toBe(true);
+
+      await waitUntil(
+        `bob reads inherited rwd child ${cId}`,
+        async () => (await getDoc(cId, authHeaders("jwt", bobJwt))).status === 200,
+        15_000,
+      );
+      expect((await getDoc(cId, authHeaders("jwt", carolJwt))).status).toBe(404);
+
+      const child = (await (await getDoc(cId, authHeaders("jwt", bobJwt))).json()) as Record<
+        string,
+        unknown
+      > & { _rev: string };
+      const edit = await putDoc(
+        cId,
+        { ...child, body: "child-edited" },
+        authHeaders("jwt", bobJwt),
+      );
+      expect(edit.ok).toBe(true);
+      const editBody = (await edit.json()) as { rev: string };
+
+      const del = await fetch(`${PROXY}/${DB}/${encodeURIComponent(cId)}`, {
+        method: "DELETE",
+        headers: { ...authHeaders("jwt", bobJwt), "If-Match": editBody.rev },
+      });
+      expect(del.ok, `inherited rwd delete: ${del.status} ${await del.text()}`).toBe(true);
+    });
   });
 
   it("_all_docs strips unauthorized docs", async () => {
@@ -265,8 +471,8 @@ describe("integration ACL", () => {
       },
       body: JSON.stringify({
         docs: [
-          { _id: docId, creator: "alice", acl: ["u-bob"], body: "hacked" },
-          { creator: "bob", body: "bob-new" },
+          { _id: docId, "acl:creator": "alice", "acl:r": ["u-bob"], body: "hacked" },
+          { "acl:creator": "bob", body: "bob-new" },
         ],
       }),
     });
@@ -310,7 +516,11 @@ describe("integration ACL", () => {
 
   it("PUT Location is relative and never leaks the Couch origin", async () => {
     const headers = authHeaders("basic", "alice", "alice-pass");
-    const put = await putDoc(`loc-probe-${suffix}`, { creator: "alice", hello: true }, headers);
+    const put = await putDoc(
+      `loc-probe-${suffix}`,
+      { "acl:creator": "alice", hello: true },
+      headers,
+    );
     expect(put.status).toBe(201);
     const location = put.headers.get("location");
     expect(location).toBeTruthy();
@@ -321,7 +531,7 @@ describe("integration ACL", () => {
     // Stress the fetchFromCouch → toClientResponse path; double-wrap races are rare.
     for (let i = 0; i < 20; i++) {
       const id = `loc-loop-${suffix}-${i}`;
-      const res = await putDoc(id, { creator: "alice", n: i }, headers);
+      const res = await putDoc(id, { "acl:creator": "alice", n: i }, headers);
       expect(res.status, await res.text()).toBe(201);
       const loc = res.headers.get("location");
       expect(loc).toBeTruthy();
@@ -336,7 +546,7 @@ describe("integration ACL", () => {
     const dst = `copy-dst-${suffix}`;
     const put = await putDoc(
       src,
-      { creator: "alice", acl: ["u-bob"], body: "copy-me" },
+      { "acl:creator": "alice", "acl:r": ["u-bob"], body: "copy-me" },
       authHeaders("jwt", aliceJwt),
     );
     expect(put.ok).toBe(true);

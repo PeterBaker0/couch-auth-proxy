@@ -185,7 +185,7 @@ describe("ACL_REQUIRE_CREATOR integration", () => {
     expect(res.status).toBe(201);
   });
 
-  it("flag on: create without creator is forbidden", async () => {
+  it("flag on: create without acl:creator is forbidden", async () => {
     const id = `no-creator-${Date.now()}`;
     const res = await fetch(`${REQUIRE_PROXY}/${DB}/${encodeURIComponent(id)}`, {
       method: "PUT",
@@ -201,7 +201,7 @@ describe("ACL_REQUIRE_CREATOR integration", () => {
     expect(body.reason).toContain(REQUIRE_CREATOR_FORBIDDEN);
   });
 
-  it("flag on: create with own creator succeeds", async () => {
+  it("flag on: create with own acl:creator succeeds", async () => {
     const id = `own-creator-${Date.now()}`;
     const res = await fetch(`${REQUIRE_PROXY}/${DB}/${encodeURIComponent(id)}`, {
       method: "PUT",
@@ -209,12 +209,12 @@ describe("ACL_REQUIRE_CREATOR integration", () => {
         "Content-Type": "application/json",
         ...authHeaders("jwt", aliceJwt),
       },
-      body: JSON.stringify({ _id: id, creator: "alice", body: "private" }),
+      body: JSON.stringify({ _id: id, "acl:creator": "alice", body: "private" }),
     });
     expect(res.status).toBe(201);
   });
 
-  it("flag on: forging creator is still forbidden", async () => {
+  it("flag on: forging acl:creator is still forbidden", async () => {
     const id = `forge-${Date.now()}`;
     const res = await fetch(`${REQUIRE_PROXY}/${DB}/${encodeURIComponent(id)}`, {
       method: "PUT",
@@ -222,7 +222,7 @@ describe("ACL_REQUIRE_CREATOR integration", () => {
         "Content-Type": "application/json",
         ...authHeaders("jwt", bobJwt),
       },
-      body: JSON.stringify({ _id: id, creator: "alice", body: "spoof" }),
+      body: JSON.stringify({ _id: id, "acl:creator": "alice", body: "spoof" }),
     });
     expect(res.status).toBe(403);
     const body = (await res.json()) as { reason?: string };

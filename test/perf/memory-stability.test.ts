@@ -101,19 +101,21 @@ let loadReport: ReturnType<typeof rateReport> | null = null;
 let gcAvailable = false;
 
 function aclPattern(i: number, owner: Principal): Record<string, unknown> {
-  switch (i % 5) {
+  switch (i % 6) {
     case 0:
-      return { creator: owner.name, kind: "private" };
+      return { "acl:creator": owner.name, kind: "private" };
     case 1:
       return {
-        creator: owner.name,
-        acl: ["u-alice", "u-bob", "u-carol", "u-dave"].filter((u) => u !== `u-${owner.name}`),
+        "acl:creator": owner.name,
+        "acl:r": ["u-alice", "u-bob", "u-carol", "u-dave"].filter((u) => u !== `u-${owner.name}`),
         kind: "shared-readers",
       };
     case 2:
-      return { creator: owner.name, acl: ["r-readers"], kind: "role-readers" };
+      return { "acl:creator": owner.name, "acl:r": ["r-readers"], kind: "role-readers" };
     case 3:
-      return { creator: owner.name, owners: ["u-bob", "u-carol"], kind: "owners" };
+      return { "acl:creator": owner.name, "acl:rw": ["u-bob", "u-carol"], kind: "writers" };
+    case 4:
+      return { "acl:creator": owner.name, "acl:rwd": ["u-bob"], kind: "rwd" };
     default:
       return { kind: "open", body: "any-member" };
   }
@@ -144,7 +146,7 @@ async function seedCorpus(): Promise<string[]> {
     if (!res.ok) throw new Error(`seed bulk: ${res.status} ${await res.text()}`);
   }
 
-  const openId = ids.find((_, i) => i % 5 === 4) ?? ids[0]!;
+  const openId = ids.find((_, i) => i % 6 === 5) ?? ids[0]!;
   await waitUntil(
     `mem seed readable ${openId}`,
     async () => {
@@ -190,7 +192,7 @@ async function steadyOp(
         body: JSON.stringify({
           _id: id,
           ...(rev ? { _rev: rev } : {}),
-          creator: principal.name,
+          "acl:creator": principal.name,
           kind: "slot-write",
           body: `slot-${i}`,
           n: i,

@@ -296,7 +296,7 @@ describe("AclCache row refresh failures", () => {
           return {
             ok: true as const,
             status: 200,
-            body: { _id: "secret", creator: "alice", acl: ["u-bob"] },
+            body: { _id: "secret", "acl:creator": "alice", "acl:r": ["u-bob"] },
           };
         }
         return { ok: false as const, status: 404, text: "missing" };
@@ -358,8 +358,8 @@ describe("AclCache row refresh failures", () => {
             body: {
               _id: "revived",
               _rev: init?.query?.rev ?? "3-live",
-              creator: "alice",
-              acl: ["u-bob"],
+              "acl:creator": "alice",
+              "acl:r": ["u-bob"],
             },
           };
         }
@@ -464,8 +464,8 @@ describe("AclCache row refresh failures", () => {
         body: {
           _id: "fresh",
           _rev: "1-fresh",
-          creator: "alice",
-          acl: ["u-bob"],
+          "acl:creator": "alice",
+          "acl:r": ["u-bob"],
         },
       };
     }) as typeof cache.adminClient.json;
@@ -562,8 +562,8 @@ describe("AclCache row refresh failures", () => {
             status: 200,
             body: {
               _id: "cold",
-              creator: "alice",
-              acl: ["u-bob"],
+              "acl:creator": "alice",
+              "acl:r": ["u-bob"],
             },
           };
         }
@@ -868,8 +868,8 @@ describe("AclCache bulk load", () => {
             status: 200,
             body: {
               _id: "deleted-private",
-              creator: "alice",
-              acl: ["u-bob"],
+              "acl:creator": "alice",
+              "acl:r": ["u-bob"],
             },
           };
         }

@@ -84,7 +84,7 @@ describe("canReadEnsured", () => {
     state.dbacl = { _r: ["r-writers"], _w: [], _d: [] };
     const ensureDocs = vi.fn(async (_db: string, ids: readonly string[]) => {
       for (const id of ids) {
-        state.acl.set(id, aclRowFromDoc({ _id: id, creator: "guest" }));
+        state.acl.set(id, aclRowFromDoc({ _id: id, "acl:creator": "guest" }));
       }
     });
     const cache = { ensureDocs } as unknown as AclCache;

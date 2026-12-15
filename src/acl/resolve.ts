@@ -182,55 +182,68 @@ function applyDbacl(acl: AclFlags, dbacl: DbAclOverlay, tokens: string[]): void 
 /**
  * Build an `AclRow` from document fields (same rules as the default map in `_design/acl`).
  *
- * Grant sources (`creator`, `acl`, `owners`):
- * - creator → r/w/d
- * - acl → read only (`_update` uses read, not write)
- * - owners → read + write (not delete)
+ * Grant sources (`acl:creator`, `acl:rwd`, `acl:rw`, `acl:r`):
+ * - `acl:creator` → r/w/d
+ * - `acl:rwd` → r/w/d
+ * - `acl:rw` → read + write (not delete)
+ * - `acl:r` → read only
  * - none of the above → `r-*` open (design docs: read-only `r-*`)
  */
 export function aclRowFromDoc(doc: {
   _id: string;
   _rev?: string;
-  creator?: unknown;
-  owners?: unknown;
-  acl?: unknown;
-  parent?: unknown;
+  "acl:creator"?: unknown;
+  "acl:rwd"?: unknown;
+  "acl:rw"?: unknown;
+  "acl:r"?: unknown;
+  "acl:inherit"?: unknown;
   _local_seq?: string | number;
 }): AclRow {
   const row: AclRow = {
     s: doc._rev ?? doc._local_seq ?? 0,
-    p: typeof doc.parent === "string" ? doc.parent : "",
+    p: typeof doc["acl:inherit"] === "string" ? doc["acl:inherit"] : "",
     _r: {},
     _w: {},
     _d: {},
   };
 
-  const hasCreator = Object.hasOwn(doc, "creator");
-  const hasOwners = Object.hasOwn(doc, "owners");
-  const hasAcl = Object.hasOwn(doc, "acl");
-  const grantSourceCount = Number(hasCreator) + Number(hasOwners) + Number(hasAcl);
+  const hasCreator = Object.hasOwn(doc, "acl:creator");
+  const hasRwd = Object.hasOwn(doc, "acl:rwd");
+  const hasRw = Object.hasOwn(doc, "acl:rw");
+  const hasR = Object.hasOwn(doc, "acl:r");
+  const grantSourceCount = Number(hasCreator) + Number(hasRwd) + Number(hasRw) + Number(hasR);
   const asUser = (v: string) => (v.startsWith("u-") ? v : `u-${v}`);
   const asUserOrRole = (v: string) => (v.startsWith("u-") || v.startsWith("r-") ? v : `u-${v}`);
 
-  if (hasCreator && typeof doc.creator === "string" && doc.creator) {
-    const userToken = asUser(doc.creator);
+  if (hasCreator && typeof doc["acl:creator"] === "string" && doc["acl:creator"]) {
+    const userToken = asUser(doc["acl:creator"]);
     row._r[userToken] = row._w[userToken] = row._d[userToken] = 1;
   }
 
-  if (hasAcl && Array.isArray(doc.acl)) {
-    for (const raw of doc.acl) {
-      if (typeof raw !== "string") continue;
-      const token = raw.startsWith("r-") || raw.startsWith("u-") ? raw : `u-${raw}`;
-      row._r[token] = 1;
-    }
-  }
-
-  if (hasOwners && Array.isArray(doc.owners)) {
-    for (const raw of doc.owners) {
-      if (typeof raw !== "string") continue;
+  if (hasRwd && Array.isArray(doc["acl:rwd"])) {
+    for (const raw of doc["acl:rwd"]) {
+      if (typeof raw !== "string" || !raw) continue;
       const token = asUserOrRole(raw);
       row._r[token] = 1;
       row._w[token] = 1;
+      row._d[token] = 1;
+    }
+  }
+
+  if (hasRw && Array.isArray(doc["acl:rw"])) {
+    for (const raw of doc["acl:rw"]) {
+      if (typeof raw !== "string" || !raw) continue;
+      const token = asUserOrRole(raw);
+      row._r[token] = 1;
+      row._w[token] = 1;
+    }
+  }
+
+  if (hasR && Array.isArray(doc["acl:r"])) {
+    for (const raw of doc["acl:r"]) {
+      if (typeof raw !== "string" || !raw) continue;
+      const token = asUserOrRole(raw);
+      row._r[token] = 1;
     }
   }
 

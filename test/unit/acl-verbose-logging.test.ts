@@ -26,7 +26,7 @@ describe("verbose ACL logging", () => {
   it("logs resolveDocAcl decisions with matched tokens", () => {
     setLogLevel("verbose");
     const spy = vi.spyOn(console, "log").mockImplementation(() => {});
-    const row = aclRowFromDoc({ _id: "doc1", creator: "alice", acl: ["u-bob"] });
+    const row = aclRowFromDoc({ _id: "doc1", "acl:creator": "alice", "acl:r": ["u-bob"] });
     resolveDocAcl({ principal: principal("bob"), docId: "doc1", row });
 
     const lines = spy.mock.calls.map((call) => JSON.parse(String(call[0])));

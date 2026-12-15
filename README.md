@@ -74,15 +74,16 @@ Spoofed `X-Auth-CouchDB-*` headers from clients are stripped.
 
 ## Document ACL
 
-| Field     | Meaning                                                         |
-| --------- | --------------------------------------------------------------- |
-| `creator` | Full r/w/d (`"alice"` or `"u-alice"`); immutable for non-admins |
-| `owners`  | r/w; cannot delete or change creator/owners                     |
-| `acl`     | read only                                                       |
-| `parent`  | inherit parent ACL (most permissive wins)                       |
+| Field         | Meaning                                                                                               |
+| ------------- | ----------------------------------------------------------------------------------------------------- |
+| `acl:creator` | Full r/w/d (`"alice"` or `"u-alice"`); immutable for non-admins                                       |
+| `acl:rwd`     | r/w/d grant tokens (`u-*`, `r-*`); may edit `acl:r`, cannot edit other `acl:*` keys                   |
+| `acl:rw`      | r/w grant tokens (`u-*`, `r-*`); cannot delete or edit `acl:creator`/`acl:rwd`/`acl:rw`/`acl:inherit` |
+| `acl:r`       | read only (`"acl:r": []` hides the doc with no `r-*` fallback)                                        |
+| `acl:inherit` | inherit parent document ACL (most permissive wins, 1 level)                                           |
 
-Missing `creator` / `owners` / `acl` → open to `r-*` (**authenticated** DB users). Anonymous callers do not receive `r-*`. Design docs default read-only for `r-*`.
-Present ACL fields are type-checked by the generated validation function and malformed values fail closed. An absent creator cannot later be claimed by a non-admin.
+Missing `acl:creator` / `acl:rwd` / `acl:rw` / `acl:r` → open to `r-*` (**authenticated** DB users). Anonymous callers do not receive `r-*`. Design docs default read-only for `r-*`.
+Present ACL fields are type-checked by the generated validation function and malformed values fail closed. An absent `acl:creator` cannot later be claimed by a non-admin.
 
 Bucket rules live on `_design/acl`:
 
@@ -126,7 +127,7 @@ Unmapped endpoints return **404** for non-admins (default-deny). `_list`, `_show
 | `COUCH_PRELOAD_DBS`                                              | Comma-separated DB names to warm on boot (ensure `_design/acl` + ACL follower)                                                                                                                                                                                                                                                            |
 | `COUCH_PRELOAD_DB_INCLUDE`                                       | Opt-in DB name patterns (exact or `/regex/flags`) matched against admin `GET /_all_dbs` at boot. **Union** with `COUCH_PRELOAD_DBS` when both set. System DBs are never selected by patterns. Results are still filtered by `ACL_DB_INCLUDE` / `ACL_DB_EXCLUDE`. Empty/unset = lazy ensure. Example: `COUCH_PRELOAD_DB_INCLUDE=/^data-/`. |
 | `ACL_AUTO_INSTALL`                                               | Auto-PUT `_design/acl` when missing on app DBs (default `true`). Never installs into `_users` / `_replicator` / `_global_changes`. Prefer `false` in production when ddocs are provisioned out-of-band.                                                                                                                                   |
-| `ACL_REQUIRE_CREATOR`                                            | When `true`, installed/migrated `_design/acl` `validate_doc_update` rejects non-admin creates that omit a non-empty `creator` (`_design/*` exempt). Default `false` preserves historical open-create semantics. Flipping the flag bumps the ddoc version so ensure rewrites the VDU.                                                      |
+| `ACL_REQUIRE_CREATOR`                                            | When `true`, installed/migrated `_design/acl` `validate_doc_update` rejects non-admin creates that omit a non-empty `acl:creator` (`_design/*` exempt). Default `false` preserves open-create semantics. Flipping the flag bumps the ddoc version (`3.0.0` ↔ `3.1.0`) so ensure rewrites the VDU.                                         |
 | `ACL_DB_INCLUDE` / `ACL_DB_EXCLUDE`                              | Opt-in database allow/deny lists (CSV). Entries are exact names or `/regex/flags`. Empty = historical behaviour. Exclude wins. Non-admins only; hidden DBs are omitted from `/_all_dbs` and return **404**. Example: `ACL_DB_INCLUDE=/^data-/`.                                                                                           |
 | `ACL_ROUTE_INCLUDE` / `ACL_ROUTE_EXCLUDE`                        | Opt-in API surface allow/deny lists (CSV). Entries are feature/bundle names (`pouch-sync`, `session`, `changes`, …), `METHOD /restmap-path` templates, or `/regex/flags` over `METHOD pathname`. Empty = all restmap routes. Exclude wins. Non-admins get **403**.                                                                        |
 | `AUTH_RESOLVE_VIA_COUCH_SESSION`                                 | Default `true`                                                                                                                                                                                                                                                                                                                            |
@@ -184,9 +185,10 @@ If Couch and couch-auth-proxy both verify JWT locally, secrets/keys must match. 
 
 ### Migrating generated `_design/acl`
 
-couch-auth-proxy stamps map freshness with `_rev` (not `_local_seq`). On ensure,
-generated legacy maps using `_local_seq` and v2.0 VDUs are upgraded. Existing
-`dbacl`, `restrict`, ACL metadata, and non-ACL views are preserved.
+couch-auth-proxy stamps map freshness with `_rev` (not `_local_seq`) and uses
+the v2 namespaced `acl:*` document schema (`_design/acl` version `3.0.0` /
+`3.1.0`). On ensure, older generated `_design/acl` documents are upgraded
+automatically while preserving existing `dbacl`, `restrict`, and non-ACL views.
 
 ## Local dev
 

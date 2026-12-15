@@ -583,12 +583,10 @@ export class AclCache {
 
   /**
    * Upgrade generated ACL ddocs while preserving bucket policy/custom views.
-   * v2.0 used `_rev` stamps but its VDU incorrectly overrode proxy delete
-   * grants from parent/dbacl; older versions also used `_local_seq`. v2.1 did
-   * not recognize role owners and allowed non-creators to retarget `parent`.
-   * v2.2 allowed a writer to claim `creator` on an existing creator-less doc.
-   * v2.4 bakes optional `ACL_REQUIRE_CREATOR` into the VDU; flipping the flag
-   * rewrites generated VDUs so creates match the process config.
+   * Pre-v3 generated ddocs (`1.*` / `2.*`) upgrade to the v3 namespaced `acl:*`
+   * map + VDU (preserving `dbacl`, `restrict`, and custom views). Flipping
+   * `ACL_REQUIRE_CREATOR` rewrites generated VDUs (`3.0.0` ↔ `3.1.0`) so
+   * creates match the process config.
    */
   private async maybeMigrateStamp(db: string, getRes: Response): Promise<void> {
     const ddoc = (await getRes.json()) as {
@@ -597,6 +595,7 @@ export class AclCache {
       version?: string;
       type?: string;
       acl?: unknown;
+      "acl:r"?: unknown;
       options?: Record<string, unknown>;
       views?: Record<string, unknown> & { acl?: { map?: string } };
       validate_doc_update?: string;
@@ -604,48 +603,49 @@ export class AclCache {
     };
     const mapSrc = ddoc.views?.acl?.map ?? "";
     const version = typeof ddoc.version === "string" ? ddoc.version : "";
-    const generatedShape = ddoc.type === "ddoc" && Array.isArray(ddoc.acl) && version.length > 0;
-    const legacyGeneratedVersion = generatedShape && /^(?:1\.|2\.0\.)/.test(version);
-    const needsGlobalViewOption =
-      generatedShape && version.startsWith("2.1.") && ddoc.options?.partitioned !== false;
-    const usesLocalSeq = /_local_seq/.test(mapSrc) && !/doc\._rev/.test(mapSrc);
+    const generatedShape =
+      ddoc.type === "ddoc" &&
+      version.length > 0 &&
+      (Array.isArray(ddoc["acl:r"]) || Array.isArray(ddoc.acl));
+    const isPreV3Generated = generatedShape && /^(?:1\.|2\.)/.test(version);
     const validateSrc = ddoc.validate_doc_update ?? "";
+    const usesLocalSeq = /_local_seq/.test(mapSrc) && !/doc\._rev/.test(mapSrc);
     const hasLegacyDeleteRule = /You can't delete doc\./.test(validateSrc);
-    const needsLegacyRewrite = legacyGeneratedVersion && (usesLocalSeq || hasLegacyDeleteRule);
-    const needsOwnerPolicyRewrite =
-      generatedShape &&
-      version.startsWith("2.1.") &&
-      /Readers list can not be changed\./.test(validateSrc) &&
-      (!/Parent can not be changed\./.test(validateSrc) || !/roleToken/.test(validateSrc));
-    const looksLikeGeneratedAclMap = /var cr = doc\.creator, acl = doc\.acl, ow = doc\.owners/.test(
-      mapSrc,
-    );
-    const needsV21FullPolicyRewrite = needsOwnerPolicyRewrite && looksLikeGeneratedAclMap;
-    const needsV22FullPolicyRewrite =
-      generatedShape &&
-      version.startsWith("2.2.") &&
-      looksLikeGeneratedAclMap &&
-      /if \(odc && odc != ndc\)/.test(validateSrc);
-    const needsCreatorPolicyRewrite =
-      generatedShape &&
-      version.startsWith("2.2.") &&
-      !looksLikeGeneratedAclMap &&
-      /if \(odc && odc != ndc\)/.test(validateSrc);
+    const looksLikeGeneratedAclMap =
+      (/doc\["acl:creator"\]/.test(mapSrc) &&
+        /doc\["acl:rwd"\]/.test(mapSrc) &&
+        /doc\["acl:rw"\]/.test(mapSrc) &&
+        /doc\["acl:r"\]/.test(mapSrc)) ||
+      (/var r = \{ s: doc\._rev/.test(mapSrc) && /var rr = \/\^r-\/, ru = \/\^u-\//.test(mapSrc)) ||
+      usesLocalSeq;
     const looksLikeGeneratedVdu =
-      /Creator can not be changed\./.test(validateSrc) &&
-      /Can't create doc on behalf of other user\./.test(validateSrc);
+      (/acl:creator can not be changed\./.test(validateSrc) &&
+        /Can't create doc on behalf of other user\./.test(validateSrc)) ||
+      (/Creator can not be changed\./.test(validateSrc) &&
+        /Can't create doc on behalf of other user\./.test(validateSrc)) ||
+      hasLegacyDeleteRule ||
+      /Readers list can not be changed\./.test(validateSrc);
+    const needsFullV3Upgrade =
+      isPreV3Generated && (looksLikeGeneratedAclMap || hasLegacyDeleteRule);
+    const needsVduOnlyV3Upgrade = isPreV3Generated && !needsFullV3Upgrade && looksLikeGeneratedVdu;
+    const needsGlobalViewOption =
+      isPreV3Generated &&
+      !needsFullV3Upgrade &&
+      !needsVduOnlyV3Upgrade &&
+      version.startsWith("2.1.") &&
+      ddoc.options?.partitioned !== false;
     const hasRequireCreatorRule = validateSrc.includes(REQUIRE_CREATOR_FORBIDDEN);
     const needsRequireCreatorRewrite =
       generatedShape &&
+      !isPreV3Generated &&
       looksLikeGeneratedVdu &&
       this.config.couch.aclRequireCreator !== hasRequireCreatorRule;
+
     if (
-      !needsLegacyRewrite &&
-      !needsOwnerPolicyRewrite &&
-      !needsCreatorPolicyRewrite &&
-      !needsV22FullPolicyRewrite &&
-      !needsRequireCreatorRewrite &&
-      !needsGlobalViewOption
+      !needsFullV3Upgrade &&
+      !needsVduOnlyV3Upgrade &&
+      !needsGlobalViewOption &&
+      !needsRequireCreatorRewrite
     ) {
       return;
     }
@@ -653,36 +653,43 @@ export class AclCache {
     const generated = buildAclDesignDoc({
       requireCreator: this.config.couch.aclRequireCreator,
     });
-    const next =
-      needsLegacyRewrite || needsV21FullPolicyRewrite || needsV22FullPolicyRewrite
+    const { acl: legacyDdocAcl, ...restDdoc } = ddoc;
+    const upgradedReaders = Object.hasOwn(ddoc, "acl:r")
+      ? ddoc["acl:r"]
+      : Array.isArray(legacyDdocAcl)
+        ? legacyDdocAcl
+        : generated["acl:r"];
+
+    const next = needsFullV3Upgrade
+      ? {
+          ...restDdoc,
+          _id: ddoc._id ?? generated._id,
+          _rev: ddoc._rev,
+          language: generated.language,
+          options: { ...ddoc.options, ...generated.options },
+          type: generated.type,
+          version: generated.version,
+          stamp: generated.stamp,
+          "acl:r": upgradedReaders,
+          views: { ...ddoc.views, acl: generated.views.acl },
+          validate_doc_update: generated.validate_doc_update,
+        }
+      : needsVduOnlyV3Upgrade || needsRequireCreatorRewrite
         ? {
             ...ddoc,
             _id: ddoc._id ?? generated._id,
             _rev: ddoc._rev,
-            language: generated.language,
             options: { ...ddoc.options, ...generated.options },
             type: generated.type,
             version: generated.version,
             stamp: generated.stamp,
-            views: { ...ddoc.views, acl: generated.views.acl },
             validate_doc_update: generated.validate_doc_update,
           }
-        : needsOwnerPolicyRewrite || needsCreatorPolicyRewrite || needsRequireCreatorRewrite
-          ? {
-              ...ddoc,
-              _id: ddoc._id ?? generated._id,
-              _rev: ddoc._rev,
-              options: { ...ddoc.options, ...generated.options },
-              type: generated.type,
-              version: generated.version,
-              stamp: generated.stamp,
-              validate_doc_update: generated.validate_doc_update,
-            }
-          : {
-              ...ddoc,
-              options: { ...ddoc.options, partitioned: false },
-              stamp: generated.stamp,
-            };
+        : {
+            ...ddoc,
+            options: { ...ddoc.options, partitioned: false },
+            stamp: generated.stamp,
+          };
     const put = await this.admin.fetch(`/${encodeURIComponent(db)}/_design/acl`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -1134,10 +1141,11 @@ export class AclCache {
       _id?: string;
       _rev?: string;
       _deleted?: boolean;
-      creator?: string;
-      owners?: string[];
-      acl?: string[];
-      parent?: string;
+      "acl:creator"?: unknown;
+      "acl:rwd"?: unknown;
+      "acl:rw"?: unknown;
+      "acl:r"?: unknown;
+      "acl:inherit"?: unknown;
     }>(
       `/${encodeURIComponent(db)}/${encodeURIComponent(id)}`,
       rev ? { query: { rev } } : undefined,
@@ -1151,10 +1159,11 @@ export class AclCache {
     return aclRowFromDoc({
       _id: doc._id!,
       _rev: doc._rev ?? rev,
-      ...(Object.hasOwn(doc, "creator") ? { creator: doc.creator } : {}),
-      ...(Object.hasOwn(doc, "owners") ? { owners: doc.owners } : {}),
-      ...(Object.hasOwn(doc, "acl") ? { acl: doc.acl } : {}),
-      ...(Object.hasOwn(doc, "parent") ? { parent: doc.parent } : {}),
+      ...(Object.hasOwn(doc, "acl:creator") ? { "acl:creator": doc["acl:creator"] } : {}),
+      ...(Object.hasOwn(doc, "acl:rwd") ? { "acl:rwd": doc["acl:rwd"] } : {}),
+      ...(Object.hasOwn(doc, "acl:rw") ? { "acl:rw": doc["acl:rw"] } : {}),
+      ...(Object.hasOwn(doc, "acl:r") ? { "acl:r": doc["acl:r"] } : {}),
+      ...(Object.hasOwn(doc, "acl:inherit") ? { "acl:inherit": doc["acl:inherit"] } : {}),
     });
   }
 
@@ -1193,10 +1202,11 @@ export class AclCache {
     const prevRev = `${start - 1}-${ids[1]}`;
     const prevRes = await this.admin.json<{
       _id?: string;
-      creator?: string;
-      owners?: string[];
-      acl?: string[];
-      parent?: string;
+      "acl:creator"?: unknown;
+      "acl:rwd"?: unknown;
+      "acl:rw"?: unknown;
+      "acl:r"?: unknown;
+      "acl:inherit"?: unknown;
     }>(`/${encodeURIComponent(db)}/${encodeURIComponent(id)}`, {
       query: { rev: prevRev },
     });
@@ -1209,10 +1219,11 @@ export class AclCache {
     return aclRowFromDoc({
       _id: doc._id!,
       _rev: prevRev,
-      ...(Object.hasOwn(doc, "creator") ? { creator: doc.creator } : {}),
-      ...(Object.hasOwn(doc, "owners") ? { owners: doc.owners } : {}),
-      ...(Object.hasOwn(doc, "acl") ? { acl: doc.acl } : {}),
-      ...(Object.hasOwn(doc, "parent") ? { parent: doc.parent } : {}),
+      ...(Object.hasOwn(doc, "acl:creator") ? { "acl:creator": doc["acl:creator"] } : {}),
+      ...(Object.hasOwn(doc, "acl:rwd") ? { "acl:rwd": doc["acl:rwd"] } : {}),
+      ...(Object.hasOwn(doc, "acl:rw") ? { "acl:rw": doc["acl:rw"] } : {}),
+      ...(Object.hasOwn(doc, "acl:r") ? { "acl:r": doc["acl:r"] } : {}),
+      ...(Object.hasOwn(doc, "acl:inherit") ? { "acl:inherit": doc["acl:inherit"] } : {}),
     });
   }
 }

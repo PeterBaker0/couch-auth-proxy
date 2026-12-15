@@ -76,8 +76,8 @@ const ConfigSchema = z
       aclAutoInstall: boolFromEnv.default(true),
       /**
        * When true, installed/migrated `_design/acl` `validate_doc_update`
-       * rejects non-admin creates that omit a non-empty `creator`
-       * (`_design/*` exempt). Default false preserves historical open-create
+       * rejects non-admin creates that omit a non-empty `acl:creator`
+       * (`_design/*` exempt). Default false preserves open-create
        * semantics. Flipping the flag bumps the ddoc version so ensure rewrites.
        */
       aclRequireCreator: boolFromEnv.default(false),

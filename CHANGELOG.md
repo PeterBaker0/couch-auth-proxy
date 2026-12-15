@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-16
+
+### Changed (BREAKING)
+
+- Replaced un-namespaced document ACL fields with the explicit `acl:*` namespace
+  (no backwards-compatible aliases or legacy fallbacks):
+  - `creator` → `acl:creator`
+  - `owners` → `acl:rw`
+  - `acl` → `acl:r` (including `_design/acl`'s self-hiding `"acl:r": []`)
+  - `parent` → `acl:inherit`
+- Added `acl:rwd` (`string[]`) grant array granting `_r` + `_w` + `_d` to matching
+  user/role tokens. Holders may edit `acl:r`, but only `acl:creator` may modify
+  `acl:rwd`, `acl:rw`, or `acl:inherit`.
+- Bumped generated `_design/acl` versions to `3.0.0` (default) and `3.1.0`
+  (`ACL_REQUIRE_CREATOR=true`) so `ensureAclDdoc` upgrades pre-v3 dev DB design
+  docs automatically while preserving `dbacl`, `restrict`, and custom views.
+- Updated `REQUIRE_CREATOR_FORBIDDEN` to `"Document must have an acl:creator."`.
+
 ## [1.7.0] - 2026-07-26
 
 ### Fixed

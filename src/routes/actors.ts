@@ -159,10 +159,11 @@ function tryOptimisticWriteAcl(
     aclRowFromDoc({
       _id: id,
       ...(rev ? { _rev: rev } : {}),
-      ...(Object.hasOwn(doc, "creator") ? { creator: doc.creator } : {}),
-      ...(Object.hasOwn(doc, "owners") ? { owners: doc.owners } : {}),
-      ...(Object.hasOwn(doc, "acl") ? { acl: doc.acl } : {}),
-      ...(Object.hasOwn(doc, "parent") ? { parent: doc.parent } : {}),
+      ...(Object.hasOwn(doc, "acl:creator") ? { "acl:creator": doc["acl:creator"] } : {}),
+      ...(Object.hasOwn(doc, "acl:rwd") ? { "acl:rwd": doc["acl:rwd"] } : {}),
+      ...(Object.hasOwn(doc, "acl:rw") ? { "acl:rw": doc["acl:rw"] } : {}),
+      ...(Object.hasOwn(doc, "acl:r") ? { "acl:r": doc["acl:r"] } : {}),
+      ...(Object.hasOwn(doc, "acl:inherit") ? { "acl:inherit": doc["acl:inherit"] } : {}),
     }),
   );
   state.tombstones?.delete(id);
@@ -664,7 +665,7 @@ export const actors: Record<string, Actor> = {
 
   /**
    * Design `_update` handlers can arbitrarily write or delete their target.
-   * Require both write and delete so a handler cannot elevate a reader/owner.
+   * Require both write and delete so a handler cannot elevate a reader or `acl:rw` writer.
    */
   async docUpdate(c, next) {
     const state = c.get("dbAclState");

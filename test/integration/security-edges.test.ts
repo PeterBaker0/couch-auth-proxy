@@ -52,8 +52,8 @@ async function putAppView(): Promise<void> {
     headers: { ...adminHeaders(), "Content-Type": "application/json" },
     body: JSON.stringify({
       _id: "_design/app",
-      // Hide from non-admins via empty acl (same pattern as _design/acl).
-      acl: [],
+      // Hide from non-admins via empty acl:r (same pattern as _design/acl).
+      "acl:r": [],
       language: "javascript",
       views: {
         by_kind: {
@@ -71,7 +71,7 @@ async function putAppView(): Promise<void> {
       updates: {
         touch: `function (doc, req) {
           if (!doc) {
-            return [{ _id: req.uuid, creator: 'evil', body: 'created-via-update' }, 'created'];
+            return [{ _id: req.uuid, "acl:creator": 'evil', body: 'created-via-update' }, 'created'];
           }
           doc.touched = true;
           return [doc, 'touched'];
@@ -118,25 +118,29 @@ describe("security edge cases", () => {
     await putAppView();
 
     const seed: Array<[string, Record<string, unknown>, string]> = [
-      [ids.alicePrivate, { creator: "alice", kind: "private", body: "secret" }, aliceJwt],
+      [ids.alicePrivate, { "acl:creator": "alice", kind: "private", body: "secret" }, aliceJwt],
       [
         ids.bobReader,
-        { creator: "alice", acl: ["u-bob"], kind: "reader", body: "bob-read" },
+        { "acl:creator": "alice", "acl:r": ["u-bob"], kind: "reader", body: "bob-read" },
         aliceJwt,
       ],
       [
         ids.bobOwner,
-        { creator: "alice", owners: ["u-bob"], kind: "owner", body: "bob-own" },
+        { "acl:creator": "alice", "acl:rw": ["u-bob"], kind: "owner", body: "bob-own" },
         aliceJwt,
       ],
       [
         ids.roleOwner,
-        { creator: "alice", owners: ["r-writers"], kind: "role-owner", body: "team-edit" },
+        { "acl:creator": "alice", "acl:rw": ["r-writers"], kind: "role-owner", body: "team-edit" },
         aliceJwt,
       ],
       [ids.open, { kind: "open", body: "any-auth" }, aliceJwt],
-      [ids.withAtt, { creator: "alice", acl: ["u-bob"], kind: "att", body: "has-att" }, aliceJwt],
-      [ids.secretAtt, { creator: "alice", kind: "secret-att", body: "no-bob" }, aliceJwt],
+      [
+        ids.withAtt,
+        { "acl:creator": "alice", "acl:r": ["u-bob"], kind: "att", body: "has-att" },
+        aliceJwt,
+      ],
+      [ids.secretAtt, { "acl:creator": "alice", kind: "secret-att", body: "no-bob" }, aliceJwt],
     ];
     for (const [id, doc, jwt] of seed) {
       const res = await putDoc(DB, id, doc, authHeaders("jwt", jwt));
@@ -479,7 +483,7 @@ describe("security edge cases", () => {
       expect(res.status).toBe(200);
       const body = (await res.json()) as { rows: Array<{ id: string }> };
       const ddocIds = body.rows.map((r) => r.id);
-      // app + acl ddocs use acl:[] → not readable
+      // app + acl ddocs use acl:r:[] → not readable
       expect(ddocIds).not.toContain("_design/acl");
       expect(ddocIds).not.toContain("_design/app");
     });
@@ -674,14 +678,14 @@ describe("security edge cases", () => {
         const putRec = await putDoc(
           DB,
           recId,
-          { creator: "alice", kind: "rec", body: "guest-create" },
+          { "acl:creator": "alice", kind: "rec", body: "guest-create" },
           authHeaders("jwt", aliceJwt),
         );
         expect(putRec.ok, `rec put: ${putRec.status} ${await putRec.text()}`).toBe(true);
         const putChild = await putDoc(
           DB,
           childId,
-          { creator: "alice", parent: recId, kind: "frev", body: "child" },
+          { "acl:creator": "alice", "acl:inherit": recId, kind: "frev", body: "child" },
           authHeaders("jwt", aliceJwt),
         );
         expect(putChild.ok, `child put: ${putChild.status} ${await putChild.text()}`).toBe(true);
@@ -694,7 +698,7 @@ describe("security edge cases", () => {
           const put = await putDoc(
             DB,
             id,
-            { creator: "alice", kind: "rec", body: `rapid-${i}` },
+            { "acl:creator": "alice", kind: "rec", body: `rapid-${i}` },
             authHeaders("jwt", aliceJwt),
           );
           expect(put.ok, `rapid put ${id}: ${put.status}`).toBe(true);
@@ -757,8 +761,8 @@ describe("security edge cases", () => {
         body: JSON.stringify({
           all_or_nothing: true,
           docs: [
-            { _id: ids.alicePrivate, creator: "alice", body: "hack" },
-            { creator: "bob", body: "should-not-commit" },
+            { _id: ids.alicePrivate, "acl:creator": "alice", body: "hack" },
+            { "acl:creator": "bob", body: "should-not-commit" },
           ],
         }),
       });
@@ -778,13 +782,13 @@ describe("security edge cases", () => {
             {
               _id: ids.alicePrivate,
               _rev: "99-deadbeef",
-              creator: "alice",
+              "acl:creator": "alice",
               body: "replay",
             },
             {
               _id: `bob-repl-${suiteId}`,
               _rev: "1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-              creator: "bob",
+              "acl:creator": "bob",
               body: "ok",
             },
           ],
@@ -962,24 +966,24 @@ describe("security edge cases", () => {
       expect((await getDoc(DB, ids.alicePrivate, authHeaders("jwt", daveJwt))).status).toBe(404);
     });
 
-    it("a writer cannot claim creator ownership of an existing open doc", async () => {
+    it("a writer cannot claim acl:creator ownership of an existing open doc", async () => {
       const current = await getDoc(DB, ids.open, authHeaders("jwt", bobJwt));
       expect(current.status).toBe(200);
       const doc = (await current.json()) as Record<string, unknown>;
       const claim = await putDoc(
         DB,
         ids.open,
-        { ...doc, creator: "bob" },
+        { ...doc, "acl:creator": "bob" },
         authHeaders("jwt", bobJwt),
       );
       expect(claim.status).toBe(403);
       const after = (await (
         await getDoc(DB, ids.open, authHeaders("jwt", daveJwt))
       ).json()) as Record<string, unknown>;
-      expect(after.creator).toBeUndefined();
+      expect(after["acl:creator"]).toBeUndefined();
     });
 
-    it("owner cannot escalate by rewriting acl/owners (VDU)", async () => {
+    it("acl:rw holder cannot escalate by rewriting acl:rw or acl:rwd (VDU)", async () => {
       const docRes = await getDoc(DB, ids.bobOwner, authHeaders("jwt", bobJwt));
       const doc = (await docRes.json()) as Record<string, unknown>;
       const res = await fetch(`${PROXY}/${DB}/${encodeURIComponent(ids.bobOwner)}`, {
@@ -990,8 +994,8 @@ describe("security edge cases", () => {
         },
         body: JSON.stringify({
           ...doc,
-          acl: ["u-carol"],
-          owners: ["u-bob", "u-carol"],
+          "acl:r": ["u-carol"],
+          "acl:rw": ["u-bob", "u-carol"],
         }),
       });
       expect(res.status).toBeGreaterThanOrEqual(400);
@@ -999,28 +1003,30 @@ describe("security edge cases", () => {
       expect(carol.status).toBe(404);
     });
 
-    it("an open document cannot be claimed by adding creator or empty policy fields", async () => {
+    it("an open document cannot be claimed by adding acl:creator or empty policy fields", async () => {
       const current = await getDoc(DB, ids.open, authHeaders("jwt", bobJwt));
       const doc = (await current.json()) as Record<string, unknown>;
 
       const claim = await putDoc(
         DB,
         ids.open,
-        { ...doc, creator: "bob" },
+        { ...doc, "acl:creator": "bob" },
         authHeaders("jwt", bobJwt),
       );
       expect(claim.status).toBeGreaterThanOrEqual(400);
 
-      const close = await putDoc(DB, ids.open, { ...doc, acl: [] }, authHeaders("jwt", bobJwt));
+      const close = await putDoc(DB, ids.open, { ...doc, "acl:r": [] }, authHeaders("jwt", bobJwt));
       expect(close.status).toBeGreaterThanOrEqual(400);
       expect((await getDoc(DB, ids.open, authHeaders("jwt", daveJwt))).status).toBe(200);
     });
 
     it("rejects malformed ACL metadata instead of indexing it as open", async () => {
       for (const [suffix, metadata] of [
-        ["creator", { creator: "" }],
-        ["acl", { acl: "bob" }],
-        ["owners", { owners: {} }],
+        ["creator", { "acl:creator": "" }],
+        ["rwd", { "acl:rwd": "bob" }],
+        ["rw", { "acl:rw": {} }],
+        ["r", { "acl:r": "bob" }],
+        ["inherit", { "acl:inherit": 42 }],
       ] as const) {
         const res = await putDoc(
           DB,
@@ -1032,14 +1038,14 @@ describe("security edge cases", () => {
       }
     });
 
-    it("role owner can change readers but cannot retarget parent inheritance", async () => {
+    it("role acl:rw holder can change acl:r but cannot retarget acl:inherit", async () => {
       const current = await getDoc(DB, ids.roleOwner, authHeaders("jwt", bobJwt));
       expect(current.status).toBe(200);
       const doc = (await current.json()) as Record<string, unknown>;
       const share = await putDoc(
         DB,
         ids.roleOwner,
-        { ...doc, acl: ["u-carol"] },
+        { ...doc, "acl:r": ["u-carol"] },
         authHeaders("jwt", bobJwt),
       );
       expect(share.ok, `role owner share: ${share.status} ${await share.text()}`).toBe(true);
@@ -1050,7 +1056,7 @@ describe("security edge cases", () => {
       const retarget = await putDoc(
         DB,
         ids.roleOwner,
-        { ...latestDoc, parent: ids.open },
+        { ...latestDoc, "acl:inherit": ids.open },
         authHeaders("jwt", bobJwt),
       );
       expect(retarget.status).toBeGreaterThanOrEqual(400);
@@ -1133,14 +1139,14 @@ describe("security edge cases", () => {
       const parent = await putDoc(
         DB,
         parentId,
-        { creator: "bob", kind: "delete-parent" },
+        { "acl:creator": "bob", kind: "delete-parent" },
         authHeaders("jwt", bobJwt),
       );
       expect(parent.ok).toBe(true);
       const child = await putDoc(
         DB,
         childId,
-        { creator: "alice", parent: parentId, kind: "delete-child" },
+        { "acl:creator": "alice", "acl:inherit": parentId, kind: "delete-child" },
         authHeaders("jwt", aliceJwt),
       );
       expect(child.ok).toBe(true);
@@ -1160,7 +1166,7 @@ describe("security edge cases", () => {
           await putDoc(
             DB,
             parentId,
-            { creator: "bob", kind: "deleted-parent" },
+            { "acl:creator": "bob", kind: "deleted-parent" },
             authHeaders("jwt", bobJwt),
           )
         ).ok,
@@ -1170,7 +1176,7 @@ describe("security edge cases", () => {
           await putDoc(
             DB,
             childId,
-            { creator: "alice", parent: parentId, kind: "orphaned-child" },
+            { "acl:creator": "alice", "acl:inherit": parentId, kind: "orphaned-child" },
             authHeaders("jwt", aliceJwt),
           )
         ).ok,
@@ -1347,7 +1353,7 @@ describe("security edge cases", () => {
           "X-Forwarded-Host": "attacker.invalid",
           "X-Forwarded-Proto": "https",
         },
-        body: JSON.stringify({ _id: id, creator: "bob", kind: "location" }),
+        body: JSON.stringify({ _id: id, "acl:creator": "bob", kind: "location" }),
       });
       expect(res.ok).toBe(true);
       const location = res.headers.get("location");

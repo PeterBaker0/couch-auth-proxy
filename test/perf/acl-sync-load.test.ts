@@ -122,19 +122,21 @@ function trackRemote(db: PouchDB.Database): PouchDB.Database {
 
 function aclPattern(i: number, owner: Principal): Record<string, unknown> {
   // Mix that forces ACL filtering on every sync surface.
-  switch (i % 5) {
+  switch (i % 6) {
     case 0:
-      return { creator: owner.name, kind: "private" };
+      return { "acl:creator": owner.name, kind: "private" };
     case 1:
       return {
-        creator: owner.name,
-        acl: ["u-alice", "u-bob", "u-carol", "u-dave"].filter((u) => u !== `u-${owner.name}`),
+        "acl:creator": owner.name,
+        "acl:r": ["u-alice", "u-bob", "u-carol", "u-dave"].filter((u) => u !== `u-${owner.name}`),
         kind: "shared-readers",
       };
     case 2:
-      return { creator: owner.name, acl: ["r-readers"], kind: "role-readers" };
+      return { "acl:creator": owner.name, "acl:r": ["r-readers"], kind: "role-readers" };
     case 3:
-      return { creator: owner.name, owners: ["u-bob", "u-carol"], kind: "owners" };
+      return { "acl:creator": owner.name, "acl:rw": ["u-bob", "u-carol"], kind: "writers" };
+    case 4:
+      return { "acl:creator": owner.name, "acl:rwd": ["u-bob"], kind: "rwd" };
     default:
       return { kind: "open", body: "any-member" };
   }
@@ -169,7 +171,7 @@ async function seedCorpus(): Promise<string[]> {
   }
 
   // Wait until a non-admin pull surface is ready for an open doc.
-  const openId = ids.find((_, i) => i % 5 === 4) ?? ids[0]!;
+  const openId = ids.find((_, i) => i % 6 === 5) ?? ids[0]!;
   await waitUntil(
     `perf seed readable ${openId}`,
     async () => {
@@ -204,7 +206,7 @@ async function httpOp(
         headers,
         body: JSON.stringify({
           _id: id,
-          creator: principal.name,
+          "acl:creator": principal.name,
           kind: "http-write",
           body: `w-${i}`,
         }),
@@ -289,8 +291,8 @@ async function runSyncPhase(): Promise<RateReport> {
           createdIds.push(id);
           await local.put({
             _id: id,
-            creator: principal.name,
-            acl: d % 2 === 0 ? ["r-readers"] : undefined,
+            "acl:creator": principal.name,
+            "acl:r": d % 2 === 0 ? ["r-readers"] : undefined,
             kind: "client-write",
             body: `round-${round}`,
             n: d,

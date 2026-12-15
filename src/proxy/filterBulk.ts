@@ -39,7 +39,7 @@ export type BulkFilterResult = {
 
 /**
  * Filter `_bulk_docs` write set by ACL.
- * New docs (no `_id`) are allowed through (Couch assigns id; VDU enforces creator).
+ * New docs (no `_id`) are allowed through (Couch assigns id; VDU enforces `acl:creator`).
  * Deletes require `_d`; updates require `_w`.
  */
 export function filterBulkDocs(

@@ -81,7 +81,7 @@ describe("single-document authorization hardening", () => {
     const res = await app.request("http://localhost/docs/possibly-existing", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ creator: "bob" }),
+      body: JSON.stringify({ "acl:creator": "bob" }),
     });
 
     expect(res.status).toBe(503);
@@ -108,7 +108,7 @@ describe("single-document authorization hardening", () => {
   });
 
   it("requires delete permission for a PUT tombstone", async () => {
-    const state = stateWith([{ _id: "owned", creator: "alice", owners: ["u-bob"] }]);
+    const state = stateWith([{ _id: "owned", "acl:creator": "alice", "acl:rw": ["u-bob"] }]);
     const { app } = appWithState(state);
     const upstream = vi.fn();
     vi.stubGlobal("fetch", upstream);
@@ -123,8 +123,26 @@ describe("single-document authorization hardening", () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
+  it("allows PUT tombstone and DELETE for an acl:rwd holder", async () => {
+    const state = stateWith([{ _id: "rwd-doc", "acl:creator": "alice", "acl:rwd": ["u-bob"] }]);
+    state.generatedAclMap = true;
+    const { app } = appWithState(state);
+    const upstream = vi.fn(async () => new Response('{"ok":true}', { status: 200 }));
+    vi.stubGlobal("fetch", upstream);
+
+    const res = await app.request("http://localhost/docs/rwd-doc", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ _id: "rwd-doc", _rev: "2-old", _deleted: true }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(upstream).toHaveBeenCalledOnce();
+    expect(state.acl.get("rwd-doc")?.deleted).toBe(true);
+  });
+
   it("never forwards uninspectable multipart document writes for non-admins", async () => {
-    const state = stateWith([{ _id: "owned", creator: "alice", owners: ["u-bob"] }]);
+    const state = stateWith([{ _id: "owned", "acl:creator": "alice", "acl:rw": ["u-bob"] }]);
     const { app } = appWithState(state);
     const upstream = vi.fn();
     vi.stubGlobal("fetch", upstream);
@@ -140,7 +158,7 @@ describe("single-document authorization hardening", () => {
   });
 
   it("requires write and delete permission for design update handlers", async () => {
-    const state = stateWith([{ _id: "shared", creator: "alice", acl: ["u-bob"] }]);
+    const state = stateWith([{ _id: "shared", "acl:creator": "alice", "acl:r": ["u-bob"] }]);
     const { app } = appWithState(state);
     const upstream = vi.fn();
     vi.stubGlobal("fetch", upstream);
@@ -154,7 +172,7 @@ describe("single-document authorization hardening", () => {
   });
 
   it("protects GET and HEAD update-handler invocations too", async () => {
-    const state = stateWith([{ _id: "shared", creator: "alice", acl: ["u-bob"] }]);
+    const state = stateWith([{ _id: "shared", "acl:creator": "alice", "acl:r": ["u-bob"] }]);
     const { app } = appWithState(state);
     const upstream = vi.fn();
     vi.stubGlobal("fetch", upstream);
@@ -214,7 +232,7 @@ describe("replication revision probes", () => {
     services.aclCache.ensureDocs = vi.fn(async (_db: string, ids: readonly string[]) => {
       for (const id of ids) {
         if (id === "private") {
-          state.acl.set("private", aclRowFromDoc({ _id: "private", creator: "alice" }));
+          state.acl.set("private", aclRowFromDoc({ _id: "private", "acl:creator": "alice" }));
         }
       }
     });
@@ -249,8 +267,8 @@ describe("replication revision probes", () => {
 describe("Couch response compatibility", () => {
   it("drops shared validators on identity-filtered responses", async () => {
     const state = stateWith([
-      { _id: "private", creator: "alice" },
-      { _id: "shared", creator: "alice", acl: ["u-bob"] },
+      { _id: "private", "acl:creator": "alice" },
+      { _id: "shared", "acl:creator": "alice", "acl:r": ["u-bob"] },
     ]);
     const { app } = appWithState(state);
     vi.stubGlobal(
@@ -290,7 +308,7 @@ describe("Couch response compatibility", () => {
   });
 
   it("fetches and filters GET representation for HEAD row endpoints", async () => {
-    const state = stateWith([{ _id: "shared", creator: "alice", acl: ["u-bob"] }]);
+    const state = stateWith([{ _id: "shared", "acl:creator": "alice", "acl:r": ["u-bob"] }]);
     const { app } = appWithState(state);
     const upstream = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       expect(init?.method).toBe("GET");
@@ -408,7 +426,7 @@ describe("admin forwarding", () => {
         "X-Forwarded-Host": "attacker.example",
         "X-Forwarded-Proto": "https",
       },
-      body: JSON.stringify({ creator: "bob" }),
+      body: JSON.stringify({ "acl:creator": "bob" }),
     });
     expect(res.status).toBe(201);
     expect(res.headers.get("location")).toBe("/docs/new");
@@ -451,7 +469,7 @@ describe("no-ACL database route policy", () => {
 describe("authoritative write refresh", () => {
   it("does not trust submitted ACL fields after new_edits:false writes", async () => {
     const state = stateWith([
-      { _id: "shared", creator: "alice", owners: ["u-bob"], acl: ["u-bob"] },
+      { _id: "shared", "acl:creator": "alice", "acl:rw": ["u-bob"], "acl:r": ["u-bob"] },
     ]);
     const { app, services } = appWithState(state);
     services.aclCache.refreshDoc = vi.fn(async () => {
@@ -460,9 +478,9 @@ describe("authoritative write refresh", () => {
         aclRowFromDoc({
           _id: "shared",
           _rev: "2-winning",
-          creator: "alice",
-          owners: ["u-bob"],
-          acl: ["u-bob"],
+          "acl:creator": "alice",
+          "acl:rw": ["u-bob"],
+          "acl:r": ["u-bob"],
         }),
       );
     });
@@ -477,9 +495,9 @@ describe("authoritative write refresh", () => {
       body: JSON.stringify({
         _id: "shared",
         _rev: "1-replayed",
-        creator: "alice",
-        owners: ["u-bob"],
-        acl: ["u-carol"],
+        "acl:creator": "alice",
+        "acl:rw": ["u-bob"],
+        "acl:r": ["u-carol"],
       }),
     });
 
@@ -489,7 +507,7 @@ describe("authoritative write refresh", () => {
   });
 
   it("refreshes administrator writes instead of waiting for the follower", async () => {
-    const state = stateWith([{ _id: "shared", creator: "alice" }]);
+    const state = stateWith([{ _id: "shared", "acl:creator": "alice" }]);
     const admin = buildPrincipal({
       ok: true,
       userCtx: { name: "admin", roles: ["_admin"] },
@@ -505,7 +523,7 @@ describe("authoritative write refresh", () => {
     const res = await app.request("http://localhost/docs/shared", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ _id: "shared", creator: "alice", acl: [] }),
+      body: JSON.stringify({ _id: "shared", "acl:creator": "alice", "acl:r": [] }),
     });
 
     expect(res.status).toBe(201);
@@ -513,7 +531,7 @@ describe("authoritative write refresh", () => {
   });
 
   it("retains tombstone grants when a non-winning revision is replayed", async () => {
-    const state = stateWith([{ _id: "deleted", creator: "bob" }]);
+    const state = stateWith([{ _id: "deleted", "acl:creator": "bob" }]);
     state.acl.set("deleted", { ...state.acl.get("deleted")!, deleted: true });
     const { app, services } = appWithState(state);
     services.aclCache.refreshDoc = vi.fn(async () => {
@@ -527,7 +545,7 @@ describe("authoritative write refresh", () => {
     const res = await app.request("http://localhost/docs/deleted?new_edits=false", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ _id: "deleted", _rev: "1-old", creator: "bob" }),
+      body: JSON.stringify({ _id: "deleted", _rev: "1-old", "acl:creator": "bob" }),
     });
 
     expect(res.status).toBe(201);
@@ -537,8 +555,8 @@ describe("authoritative write refresh", () => {
 
   it("marks a successfully deleted parent before authorizing children", async () => {
     const state = stateWith([
-      { _id: "parent", creator: "bob" },
-      { _id: "child", creator: "alice", parent: "parent" },
+      { _id: "parent", "acl:creator": "bob" },
+      { _id: "child", "acl:creator": "alice", "acl:inherit": "parent" },
     ]);
     const { app, services } = appWithState(state);
     services.aclCache.refreshDoc = vi.fn(async () => {
@@ -564,7 +582,7 @@ describe("authoritative write refresh", () => {
       userCtx: { name: "alice", roles: ["readers"] },
       info: { authenticated: "jwt" },
     });
-    const state = stateWith([{ _id: "gone", creator: "alice", acl: ["u-bob"] }]);
+    const state = stateWith([{ _id: "gone", "acl:creator": "alice", "acl:r": ["u-bob"] }]);
     const { app, services } = appWithState(state, 200, alice);
     services.aclCache.refreshDoc = vi.fn(async () => {
       // Simulate failed pre-delete recovery: empty deny row replaces grants.
@@ -596,7 +614,12 @@ describe("authoritative write refresh", () => {
     const recreated = await app.request("http://localhost/docs/gone", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ _id: "gone", creator: "alice", acl: ["u-bob"], body: "back" }),
+      body: JSON.stringify({
+        _id: "gone",
+        "acl:creator": "alice",
+        "acl:r": ["u-bob"],
+        body: "back",
+      }),
     });
     expect(recreated.status).toBe(201);
     expect(upstream).toHaveBeenCalledTimes(2);
@@ -605,8 +628,8 @@ describe("authoritative write refresh", () => {
 
 describe("COPY destination authorization", () => {
   const state = stateWith([
-    { _id: "source", creator: "alice", acl: ["u-bob"] },
-    { _id: "destination", creator: "alice" },
+    { _id: "source", "acl:creator": "alice", "acl:r": ["u-bob"] },
+    { _id: "destination", "acl:creator": "alice" },
   ]);
 
   it("authorizes the destination id without its revision query", async () => {
@@ -639,7 +662,7 @@ describe("COPY destination authorization", () => {
   });
 
   it("applies PUT method restrictions to the COPY destination", async () => {
-    const restricted = stateWith([{ _id: "source", creator: "alice", acl: ["u-bob"] }]);
+    const restricted = stateWith([{ _id: "source", "acl:creator": "alice", "acl:r": ["u-bob"] }]);
     restricted.compiledRestrict = compileRestrict({
       put: { "*": [] },
     });
@@ -678,7 +701,7 @@ describe("reserved design endpoints", () => {
   });
 
   it("rejects encoded design separators before generic attachment routing", async () => {
-    const state = stateWith([{ _id: "_design/app" }, { _id: "private", creator: "alice" }]);
+    const state = stateWith([{ _id: "_design/app" }, { _id: "private", "acl:creator": "alice" }]);
     const { app } = appWithState(state);
     const upstream = vi.fn();
     vi.stubGlobal("fetch", upstream);
@@ -702,7 +725,7 @@ describe("_bulk_get cache synchronization", () => {
     const { app, services } = appWithState(state);
     services.aclCache.ensureDocs = vi.fn(async (_db: string, ids: readonly string[]) => {
       for (const id of ids) {
-        state.acl.set(id, aclRowFromDoc({ _id: id, creator: "bob" }));
+        state.acl.set(id, aclRowFromDoc({ _id: id, "acl:creator": "bob" }));
       }
     });
     const upstream = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -736,8 +759,8 @@ describe("_bulk_get cache synchronization", () => {
 describe("Mango field projection", () => {
   it("injects _id for filtering and removes it from the client projection", async () => {
     const state = stateWith([
-      { _id: "private", creator: "alice" },
-      { _id: "shared", creator: "alice", acl: ["u-bob"] },
+      { _id: "private", "acl:creator": "alice" },
+      { _id: "shared", "acl:creator": "alice", "acl:r": ["u-bob"] },
     ]);
     const { app } = appWithState(state);
     const upstream = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -775,8 +798,8 @@ describe("Mango field projection", () => {
 
   it("preserves Couch's all-fields behavior for an empty fields array", async () => {
     const state = stateWith([
-      { _id: "private", creator: "alice" },
-      { _id: "shared", creator: "alice", acl: ["u-bob"] },
+      { _id: "private", "acl:creator": "alice" },
+      { _id: "shared", "acl:creator": "alice", "acl:r": ["u-bob"] },
     ]);
     const { app } = appWithState(state);
     const upstream = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {

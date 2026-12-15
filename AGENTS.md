@@ -13,7 +13,7 @@ This is `couch-auth-proxy`: a TypeScript (Hono) reverse proxy that enforces per-
 
 - Full stack (built image, closest to prod): `docker compose up -d --build` starts CouchDB 3.5, a one-shot `couch-init` (creates `acldemo` DB + demo users), and the proxy on `http://127.0.0.1:8000`. Verify with `/_couch-auth-proxy/health` and `/_couch-auth-proxy/ready` (both return `{"ok":true}`).
 - Host dev (hot reload): publish CouchDB first with `docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d couchdb couch-init` (exposes Couch on host `5985`), then run `pnpm dev` with `COUCH_URL=http://127.0.0.1:5985` and the admin creds (see the "Local dev" block in `README.md`). Running the docker proxy and `pnpm dev` at once requires different `PORT`s (proxy uses 8000).
-- Demo users (created by `couch-init`): `alice`/`alice-pass` (role `readers`), `bob`/`bob-pass` (role `writers`), admin `admin`/`password`. A document with `creator: "<user>"` is private to that user; missing ACL fields make it readable by any authenticated DB member.
+- Demo users (created by `couch-init`): `alice`/`alice-pass` (role `readers`), `bob`/`bob-pass` (role `writers`), admin `admin`/`password`. A document with `"acl:creator": "<user>"` is private to that user; missing `acl:*` grant fields make it readable by any authenticated DB member.
 
 ### Lint / test / build (commands in `package.json`)
 

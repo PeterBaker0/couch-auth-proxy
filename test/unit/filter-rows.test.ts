@@ -23,7 +23,9 @@ function principal(name: string, roles: string[] = []) {
   });
 }
 
-function stateWith(docs: Array<{ _id: string; creator?: string; acl?: string[] }>): DbAclState {
+function stateWith(
+  docs: Array<{ _id: string; "acl:creator"?: string; "acl:r"?: string[] }>,
+): DbAclState {
   const acl = new Map(docs.map((d) => [d._id, aclRowFromDoc(d)]));
   return {
     name: "test",
@@ -36,8 +38,8 @@ function stateWith(docs: Array<{ _id: string; creator?: string; acl?: string[] }
 
 describe("filterRows", () => {
   const state = stateWith([
-    { _id: "a", creator: "alice" },
-    { _id: "b", creator: "alice", acl: ["u-bob"] },
+    { _id: "a", "acl:creator": "alice" },
+    { _id: "b", "acl:creator": "alice", "acl:r": ["u-bob"] },
   ]);
 
   it("strips unauthorized rows and unfiltered corpus metadata", () => {
@@ -110,13 +112,13 @@ describe("filterRows", () => {
 });
 
 describe("filterBulkDocs", () => {
-  const state = stateWith([{ _id: "a", creator: "alice" }]);
+  const state = stateWith([{ _id: "a", "acl:creator": "alice" }]);
 
   it("rejects unauthorized updates and merges results", () => {
     const filtered = filterBulkDocs(state, principal("bob"), {
       docs: [
         { _id: "a", x: 1 },
-        { _id: "new", creator: "bob" },
+        { _id: "new", "acl:creator": "bob" },
       ],
     });
     expect(filtered.hadDenied).toBe(true);
@@ -211,8 +213,8 @@ describe("filterBulkDocs", () => {
 describe("filterFindDocs", () => {
   it("filters mango docs by read ACL", () => {
     const state = stateWith([
-      { _id: "a", creator: "alice" },
-      { _id: "b", creator: "alice", acl: ["u-bob"] },
+      { _id: "a", "acl:creator": "alice" },
+      { _id: "b", "acl:creator": "alice", "acl:r": ["u-bob"] },
     ]);
     const out = filterFindDocs(state, principal("bob"), {
       docs: [{ _id: "a" }, { _id: "b" }],
@@ -223,7 +225,7 @@ describe("filterFindDocs", () => {
   });
 
   it("drops docs without _id (fail closed)", () => {
-    const state = stateWith([{ _id: "b", creator: "alice", acl: ["u-bob"] }]);
+    const state = stateWith([{ _id: "b", "acl:creator": "alice", "acl:r": ["u-bob"] }]);
     const out = filterFindDocs(state, principal("bob"), {
       docs: [{ body: "no-id" } as { _id?: string }, { _id: "b" }],
     });
@@ -233,8 +235,8 @@ describe("filterFindDocs", () => {
 
 describe("filterRevsObject", () => {
   const state = stateWith([
-    { _id: "a", creator: "alice" },
-    { _id: "b", creator: "alice", acl: ["u-bob"] },
+    { _id: "a", "acl:creator": "alice" },
+    { _id: "b", "acl:creator": "alice", "acl:r": ["u-bob"] },
   ]);
 
   it("keeps readable ids and writable create ids; drops forbidden", () => {

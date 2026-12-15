@@ -3,7 +3,7 @@
  *
  * Uploaded (or migrated) into application databases. Contains:
  * - `views.acl` map — emits compact ACL rows keyed by doc id
- * - `validate_doc_update` — enforces creator/owners/acl immutability rules
+ * - `validate_doc_update` — enforces `acl:creator` / `acl:rwd` / `acl:rw` / `acl:r` / `acl:inherit` rules
  *
  * IMPORTANT (CouchDB 3.x):
  * - `options.local_seq` still exists, but `_local_seq` is shard-local.
@@ -14,16 +14,16 @@
  * Map / VDU sources are kept as strings so they upload to CouchDB unchanged.
  */
 
-/** Ddoc version when `ACL_REQUIRE_CREATOR` is off (historical create semantics). */
-export const ACL_DDOC_VERSION_DEFAULT = "2.3.0";
+/** Ddoc version when `ACL_REQUIRE_CREATOR` is off (v2 namespaced `acl:*` schema). */
+export const ACL_DDOC_VERSION_DEFAULT = "3.0.0";
 /**
  * Ddoc version when `ACL_REQUIRE_CREATOR` is on. Bumped so ensure/migrate
  * rewrites the VDU when the flag flips.
  */
-export const ACL_DDOC_VERSION_REQUIRE_CREATOR = "2.4.0";
+export const ACL_DDOC_VERSION_REQUIRE_CREATOR = "3.1.0";
 
 export type BuildAclDesignDocOptions = {
-  /** When true, VDU rejects non-admin creates that omit `creator`. */
+  /** When true, VDU rejects non-admin creates that omit `acl:creator`. */
   requireCreator?: boolean;
   /** Override generated `version` (tests / migrations). */
   version?: string;
@@ -47,7 +47,7 @@ export function buildAclDesignDoc(options: BuildAclDesignDocOptions = {}) {
     type: "ddoc",
     version,
     stamp: Date.now(),
-    acl: [] as string[],
+    "acl:r": [] as string[],
     views: {
       acl: {
         map: ACL_MAP_SOURCE,
@@ -59,21 +59,22 @@ export function buildAclDesignDoc(options: BuildAclDesignDocOptions = {}) {
 
 /**
  * Couch map function source: emit `{ s, p, _r, _w, _d }` per document.
- * Stamp `s` is `doc._rev` (v2). Must stay in sync with `aclRowFromDoc` semantics.
+ * Stamp `s` is `doc._rev`. Must stay in sync with `aclRowFromDoc` semantics.
  */
 export const ACL_MAP_SOURCE = `function (doc) {
   var r = { s: doc._rev || "", p: "", _r: {}, _w: {}, _d: {} };
   var tmp = "", i;
-  var cr = doc.creator, acl = doc.acl, ow = doc.owners;
+  var cr = doc["acl:creator"], rwd = doc["acl:rwd"], rw = doc["acl:rw"], rd = doc["acl:r"];
   var S = "string", O = "object", F = "function";
   var rr = /^r-/, ru = /^u-/;
   var has = function (o, k) {
     return Object.prototype.hasOwnProperty.call(o, k);
   };
-  var hasCr = has(doc, "creator");
-  var hasAcl = has(doc, "acl");
-  var hasOw = has(doc, "owners");
-  var ctr = (hasCr ? 1 : 0) + (hasAcl ? 1 : 0) + (hasOw ? 1 : 0);
+  var hasCr = has(doc, "acl:creator");
+  var hasRwd = has(doc, "acl:rwd");
+  var hasRw = has(doc, "acl:rw");
+  var hasR = has(doc, "acl:r");
+  var ctr = (hasCr ? 1 : 0) + (hasRwd ? 1 : 0) + (hasRw ? 1 : 0) + (hasR ? 1 : 0);
 
   if (hasCr && typeof cr == S && cr) {
     tmp = cr;
@@ -81,22 +82,32 @@ export const ACL_MAP_SOURCE = `function (doc) {
     r._r[tmp] = r._w[tmp] = r._d[tmp] = 1;
   }
 
-  if (hasAcl && acl != null && typeof acl == O && typeof acl.slice == F) {
-    for (i = 0; i < acl.length; i++) {
-      tmp = acl[i];
-      if (typeof tmp == S) {
-        if (rr.test(tmp) || ru.test(tmp)) r._r[tmp] = 1;
-        else r._r["u-" + tmp] = 1;
+  if (hasRwd && rwd != null && typeof rwd == O && typeof rwd.slice == F) {
+    for (i = 0; i < rwd.length; i++) {
+      tmp = rwd[i];
+      if (typeof tmp == S && tmp) {
+        if (!rr.test(tmp) && !ru.test(tmp)) tmp = "u-" + tmp;
+        r._r[tmp] = r._w[tmp] = r._d[tmp] = 1;
       }
     }
   }
 
-  if (hasOw && ow != null && typeof ow == O && typeof ow.slice == F) {
-    for (i = 0; i < ow.length; i++) {
-      tmp = ow[i];
-      if (typeof tmp == S) {
+  if (hasRw && rw != null && typeof rw == O && typeof rw.slice == F) {
+    for (i = 0; i < rw.length; i++) {
+      tmp = rw[i];
+      if (typeof tmp == S && tmp) {
         if (!rr.test(tmp) && !ru.test(tmp)) tmp = "u-" + tmp;
         r._r[tmp] = r._w[tmp] = 1;
+      }
+    }
+  }
+
+  if (hasR && rd != null && typeof rd == O && typeof rd.slice == F) {
+    for (i = 0; i < rd.length; i++) {
+      tmp = rd[i];
+      if (typeof tmp == S && tmp) {
+        if (rr.test(tmp) || ru.test(tmp)) r._r[tmp] = 1;
+        else r._r["u-" + tmp] = 1;
       }
     }
   }
@@ -107,25 +118,25 @@ export const ACL_MAP_SOURCE = `function (doc) {
     else r._r[tmp] = r._w[tmp] = r._d[tmp] = 1;
   }
 
-  if (typeof doc.parent == S) r.p = doc.parent;
+  if (typeof doc["acl:inherit"] == S) r.p = doc["acl:inherit"];
   emit(doc._id, r);
 }`;
 
 /** Marker string present only in require-creator VDU bodies (migration sniff). */
-export const REQUIRE_CREATOR_FORBIDDEN = "Document must have a creator.";
+export const REQUIRE_CREATOR_FORBIDDEN = "Document must have an acl:creator.";
 
 /**
  * Build Couch `validate_doc_update` source.
  *
  * When `requireCreator` is true, non-admin creates of non-`_design` docs must
- * include a non-empty `creator`. Existing creator-less docs remain readable as
+ * include a non-empty `acl:creator`. Existing creator-less docs remain readable as
  * `r-*` via the map; this flag only blocks new unstamped creates.
  */
 export function buildValidateDocUpdateSource(requireCreator = false): string {
   const requireCreatorCheck = requireCreator
     ? `
       if (!/^_design/.test(nd._id || "")) {
-        if (typeof nd.creator != S || !nd.creator)
+        if (typeof nd["acl:creator"] != S || !nd["acl:creator"])
           throw { forbidden: "${REQUIRE_CREATOR_FORBIDDEN}" };
       }
 `
@@ -141,7 +152,7 @@ export function buildValidateDocUpdateSource(requireCreator = false): string {
   var S = "string";
   var rr = /^r-/;
   var isA = function (o) {
-    return typeof o == O && typeof o.slice == F;
+    return o != null && typeof o == O && typeof o.slice == F;
   };
   var has = function (o, k) {
     return Object.prototype.hasOwnProperty.call(o, k);
@@ -158,49 +169,57 @@ export function buildValidateDocUpdateSource(requireCreator = false): string {
     if (!isA(o[k])) return "invalid";
     return JSON.stringify(o[k].slice().sort());
   };
+  var matchesList = function (list) {
+    if (!isA(list)) return false;
+    if (typeof u == S && u && (list.indexOf(u) >= 0 || list.indexOf(uu) >= 0)) return true;
+    for (var j = 0; j < roles.length; j++) {
+      if (typeof roles[j] == S) {
+        var roleToken = rr.test(roles[j]) ? roles[j] : "r-" + roles[j];
+        if (list.indexOf(roleToken) >= 0) return true;
+      }
+    }
+    return false;
+  };
 
   if (!adm) {
     if (!nd._deleted) {
-      if (has(nd, "creator") && (typeof nd.creator != S || !nd.creator))
-        throw { forbidden: "Creator must be a non-empty string." };
-      if (has(nd, "owners") && !validList(nd.owners))
-        throw { forbidden: "Owners must be an array of non-empty strings." };
-      if (has(nd, "acl") && !validList(nd.acl))
-        throw { forbidden: "ACL must be an array of non-empty strings." };
-      if (has(nd, "parent") && typeof nd.parent != S)
-        throw { forbidden: "Parent must be a string." };
+      if (has(nd, "acl:creator") && (typeof nd["acl:creator"] != S || !nd["acl:creator"]))
+        throw { forbidden: "acl:creator must be a non-empty string." };
+      if (has(nd, "acl:rwd") && !validList(nd["acl:rwd"]))
+        throw { forbidden: "acl:rwd must be an array of non-empty strings." };
+      if (has(nd, "acl:rw") && !validList(nd["acl:rw"]))
+        throw { forbidden: "acl:rw must be an array of non-empty strings." };
+      if (has(nd, "acl:r") && !validList(nd["acl:r"]))
+        throw { forbidden: "acl:r must be an array of non-empty strings." };
+      if (has(nd, "acl:inherit") && typeof nd["acl:inherit"] != S)
+        throw { forbidden: "acl:inherit must be a string." };
     }
 
     if (!od) {
-${requireCreatorCheck}      if (has(nd, "creator") && nd.creator != u && nd.creator != uu)
+${requireCreatorCheck}      if (has(nd, "acl:creator") && (typeof u != S || !u || (nd["acl:creator"] !== u && nd["acl:creator"] !== uu)))
         throw { forbidden: "Can't create doc on behalf of other user." };
     } else {
-      var odc = od.creator;
-      var odw = (isA(od.owners) ? od.owners.slice() : []).sort();
-      var odws = listSig(od, "owners");
-      var odas = listSig(od, "acl");
-      var ndc = nd.creator;
-      var notCreator = odc != u && odc != uu;
-      var notOwner = notCreator && odw.indexOf(u) == -1 && odw.indexOf(uu) == -1;
-      var i, roleToken;
-      for (i = 0; notOwner && i < roles.length; i++) {
-        if (typeof roles[i] == S) {
-          roleToken = rr.test(roles[i]) ? roles[i] : "r-" + roles[i];
-          if (odw.indexOf(roleToken) >= 0) notOwner = false;
-        }
-      }
-      var odp = typeof od.parent == S ? od.parent : "";
-      var ndp = typeof nd.parent == S ? nd.parent : "";
+      var odc = od["acl:creator"];
+      var ndc = nd["acl:creator"];
+      var notCreator = typeof odc != S || !odc || (odc !== u && odc !== uu);
+      var canEditReaders = !notCreator || matchesList(od["acl:rwd"]) || matchesList(od["acl:rw"]);
+      var odRwdSig = listSig(od, "acl:rwd");
+      var odRwSig = listSig(od, "acl:rw");
+      var odRSig = listSig(od, "acl:r");
+      var odInherit = typeof od["acl:inherit"] == S ? od["acl:inherit"] : "";
+      var ndInherit = typeof nd["acl:inherit"] == S ? nd["acl:inherit"] : "";
 
       if (!nd._deleted) {
-        if (has(od, "creator") != has(nd, "creator") || odc != ndc)
-          throw { forbidden: "Creator can not be changed." };
-        if (notCreator && odws != listSig(nd, "owners"))
-          throw { forbidden: "Owners list can not be changed." };
-        if (notOwner && odas != listSig(nd, "acl"))
-          throw { forbidden: "Readers list can not be changed." };
-        if (notCreator && odp != ndp)
-          throw { forbidden: "Parent can not be changed." };
+        if (has(od, "acl:creator") != has(nd, "acl:creator") || odc !== ndc)
+          throw { forbidden: "acl:creator can not be changed." };
+        if (notCreator && odRwdSig != listSig(nd, "acl:rwd"))
+          throw { forbidden: "acl:rwd can not be changed." };
+        if (notCreator && odRwSig != listSig(nd, "acl:rw"))
+          throw { forbidden: "acl:rw can not be changed." };
+        if (!canEditReaders && odRSig != listSig(nd, "acl:r"))
+          throw { forbidden: "acl:r can not be changed." };
+        if (notCreator && odInherit != ndInherit)
+          throw { forbidden: "acl:inherit can not be changed." };
       }
     }
   }
@@ -209,6 +228,6 @@ ${requireCreatorCheck}      if (has(nd, "creator") && nd.creator != u && nd.crea
 
 /**
  * Default VDU source (`ACL_REQUIRE_CREATOR` off). Kept as a constant so unit
- * tests can assert the historical create semantics are unchanged.
+ * tests can assert the default create semantics are unchanged.
  */
 export const VALIDATE_DOC_UPDATE_SOURCE = buildValidateDocUpdateSource(false);

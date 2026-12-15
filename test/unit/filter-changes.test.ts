@@ -18,8 +18,8 @@ function state(overrides?: Partial<DbAclState>): DbAclState {
   return {
     name: "docs",
     acl: new Map([
-      ["private", aclRowFromDoc({ _id: "private", creator: "alice" })],
-      ["shared", aclRowFromDoc({ _id: "shared", creator: "alice", acl: ["u-bob"] })],
+      ["private", aclRowFromDoc({ _id: "private", "acl:creator": "alice" })],
+      ["shared", aclRowFromDoc({ _id: "shared", "acl:creator": "alice", "acl:r": ["u-bob"] })],
     ]),
     noacl: false,
     ready: true,
@@ -176,12 +176,12 @@ describe("filterChangesStream", () => {
       });
       const ensureDocs = vi.fn(async (_db: string, ids: readonly string[]) => {
         for (const id of ids) {
-          dbState.acl.set(id, aclRowFromDoc({ _id: id, creator: "guest" }));
+          dbState.acl.set(id, aclRowFromDoc({ _id: id, "acl:creator": "guest" }));
         }
       });
       const upstream = stream(
         JSON.stringify({
-          results: [{ id: "rec-1", seq: "9-a", doc: { _id: "rec-1", creator: "guest" } }],
+          results: [{ id: "rec-1", seq: "9-a", doc: { _id: "rec-1", "acl:creator": "guest" } }],
           last_seq: "9-a",
         }),
       );
@@ -206,7 +206,10 @@ describe("filterChangesStream", () => {
       const dbState = state({ acl: new Map() });
       const ensureDocs = vi.fn(async (_db: string, ids: readonly string[]) => {
         for (const id of ids) {
-          dbState.acl.set(id, aclRowFromDoc({ _id: id, creator: "alice", acl: ["u-bob"] }));
+          dbState.acl.set(
+            id,
+            aclRowFromDoc({ _id: id, "acl:creator": "alice", "acl:r": ["u-bob"] }),
+          );
         }
       });
 
@@ -229,7 +232,10 @@ describe("filterChangesStream", () => {
       const dbState = state({ acl: new Map() });
       const ensureDocs = vi.fn(async (_db: string, ids: readonly string[]) => {
         for (const id of ids) {
-          dbState.acl.set(id, aclRowFromDoc({ _id: id, creator: "alice", acl: ["u-bob"] }));
+          dbState.acl.set(
+            id,
+            aclRowFromDoc({ _id: id, "acl:creator": "alice", "acl:r": ["u-bob"] }),
+          );
         }
       });
 
@@ -253,7 +259,7 @@ describe("filterChangesStream", () => {
       const ensureDocs = vi.fn(async (_db: string, ids: readonly string[]) => {
         for (const id of ids) {
           // Creator-only; carol has no grant and no dbacl.
-          dbState.acl.set(id, aclRowFromDoc({ _id: id, creator: "alice" }));
+          dbState.acl.set(id, aclRowFromDoc({ _id: id, "acl:creator": "alice" }));
         }
       });
 
@@ -274,7 +280,7 @@ describe("filterChangesStream", () => {
       const continuousState = state({ acl: new Map() });
       const ensureContinuous = vi.fn(async (_db: string, ids: readonly string[]) => {
         for (const id of ids) {
-          continuousState.acl.set(id, aclRowFromDoc({ _id: id, creator: "alice" }));
+          continuousState.acl.set(id, aclRowFromDoc({ _id: id, "acl:creator": "alice" }));
         }
       });
       const continuous = await text(
@@ -349,7 +355,10 @@ describe("filterChangesStream", () => {
       const dbState = state({ acl: new Map() });
       const ensureDocs = vi.fn(async (_db: string, ids: readonly string[]) => {
         for (const id of ids) {
-          dbState.acl.set(id, aclRowFromDoc({ _id: id, creator: "alice", acl: ["u-bob"] }));
+          dbState.acl.set(
+            id,
+            aclRowFromDoc({ _id: id, "acl:creator": "alice", "acl:r": ["u-bob"] }),
+          );
         }
       });
 

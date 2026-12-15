@@ -10,11 +10,11 @@ For install, ops, and endpoint coverage, see [README.md](./README.md).
 
 couch-auth-proxy sits in front of CouchDB and answers one question per request: **given who this caller is, may they read / write / delete this document (or see this row)?**
 
-Identity comes from Couch (cookie, Basic, or **JWT Bearer**). The proxy does not invent its own user store—it asks Couch `GET /_session`, then turns that session into ACL **tokens**. Document grants (`acl`, `owners`, `creator`) and bucket rules (`dbacl`, `restrict`) match those tokens.
+Identity comes from Couch (cookie, Basic, or **JWT Bearer**). The proxy does not invent its own user store—it asks Couch `GET /_session`, then turns that session into ACL **tokens**. Document grants (`acl:creator`, `acl:rwd`, `acl:rw`, `acl:r`) and bucket rules (`dbacl`, `restrict`) match those tokens.
 
 ### The JWT → roles → ACL chain
 
-If a document has `"acl": ["r-teamAMember"]`, any authenticated caller whose session includes the Couch role `teamAMember` gets **read** access to that doc—**provided they already pass Couch DB membership** (`_security`).
+If a document has `"acl:r": ["r-teamAMember"]`, any authenticated caller whose session includes the Couch role `teamAMember` gets **read** access to that doc—**provided they already pass Couch DB membership** (`_security`).
 
 Concrete flow:
 
@@ -22,7 +22,7 @@ Concrete flow:
 2. **Couch** validates the JWT (`[jwt_keys]` / `[jwt_auth]`) and maps a claim (demo: `_couchdb.roles`) into `userCtx.roles`.
 3. **Proxy** expands each role into match tokens: `teamAMember` **and** `r-teamAMember` (same for every role).
 4. **DB gate** — Couch `_security` must still allow the user or role as a member (otherwise Couch rejects before/at the membership boundary).
-5. **Doc ACL** — `"acl": ["r-teamAMember"]` grants **read** to anyone holding that token. Use `owners` for read+write, `creator` for full r/w/d.
+5. **Doc ACL** — `"acl:r": ["r-teamAMember"]` grants **read** to anyone holding that token. Use `acl:rw` for read+write, `acl:rwd` for read+write+delete, and `acl:creator` for full r/w/d plus grant management.
 
 Cookie/Basic sessions work the same way: whatever roles Couch puts on `userCtx` become the same tokens. JWT is just how those roles often arrive in modern apps.
 
@@ -33,7 +33,7 @@ userCtx.roles: ["teamAMember"]
         ↓  proxy token expansion
 aclTokens: […, "teamAMember", "r-teamAMember", "r-*", …]
         ↓  match against doc
-{ "acl": ["r-teamAMember"] }  →  read ✓
+{ "acl:r": ["r-teamAMember"] }  →  read ✓
 ```
 
 ### Case study: team-shared notes
@@ -47,22 +47,22 @@ aclTokens: […, "teamAMember", "r-teamAMember", "r-*", …]
 **Docs**
 
 ```json
-{ "_id": "note-private", "creator": "alice", "body": "only alice" }
+{ "_id": "note-private", "acl:creator": "alice", "body": "only alice" }
 
-{ "_id": "note-team-a", "creator": "alice", "acl": ["r-teamAMember"], "body": "team A" }
+{ "_id": "note-team-a", "acl:creator": "alice", "acl:r": ["r-teamAMember"], "body": "team A" }
 
 { "_id": "note-open", "body": "any authenticated member" }
 ```
 
 **What happens**
 
-| Caller                                     | `note-private`           | `note-team-a` | `note-open`                    |
-| ------------------------------------------ | ------------------------ | ------------- | ------------------------------ |
-| Alice (role `teamAMember`)                 | read/write/delete        | read          | full (no grant fields → `r-*`) |
-| Bob (role `teamBMember`)                   | **404** (not visible)    | **404**       | full                           |
-| Carol (valid JWT, role not in `_security`) | blocked at DB membership | same          | same                           |
+| Caller                                     | `note-private`           | `note-team-a`     | `note-open`                    |
+| ------------------------------------------ | ------------------------ | ----------------- | ------------------------------ |
+| Alice (role `teamAMember`)                 | read/write/delete        | read/write/delete | full (no grant fields → `r-*`) |
+| Bob (role `teamBMember`)                   | **404** (not visible)    | **404**           | full                           |
+| Carol (valid JWT, role not in `_security`) | blocked at DB membership | same              | same                           |
 
-Sharing with a role is therefore: put **`r-<roleName>`** on the doc (or in `owners` / `dbacl`), ensure that role is a DB member (or the user is named in membership), and mint JWTs whose roles claim includes `<roleName>`. Always use the `r-` prefix on **grants**—a bare `"teamAMember"` in `acl` is treated as a **username** (`u-teamAMember`), not a role.
+Sharing with a role is therefore: put **`r-<roleName>`** on the doc (in `acl:r`, `acl:rw`, `acl:rwd`, or bucket `dbacl`), ensure that role is a DB member (or the user is named in membership), and mint JWTs whose roles claim includes `<roleName>`. Always use the `r-` prefix on **grants**—a bare `"teamAMember"` in `acl:r` / `acl:rw` / `acl:rwd` is treated as a **username** (`u-teamAMember`), not a role.
 
 ---
 
@@ -99,14 +99,15 @@ Auth is Couch-native (`POST /_session`, cookie, Basic, or Bearer JWT validated b
 | -------------------------- | -------------------------------------------------------- |
 | `u-<name>` / bare `<name>` | That user (`sub` / session name)                         |
 | `r-<role>`                 | That Couch role (from JWT roles claim or `_users` roles) |
-| `r-*`                      | Any **authenticated** DB user (not anonymous)If          |
+| `r-*`                      | Any **authenticated** DB user (not anonymous)            |
 | `_admin` role              | Server admin — full bypass                               |
 
-**JWT roles → doc grants:** a claim role `teamAMember` becomes principal tokens `teamAMember` and `r-teamAMember`. Matching against `"acl": ["r-teamAMember"]` therefore grants read to every JWT that carries that role—again, only after DB membership allows the caller in.
+**JWT roles → doc grants:** a claim role `teamAMember` becomes principal tokens `teamAMember` and `r-teamAMember`. Matching against `"acl:r": ["r-teamAMember"]` therefore grants read to every JWT that carries that role—again, only after DB membership allows the caller in.
 
 Prefer writing grants as `u-alice` / `r-teamAMember`. Bare names on docs/restrict/dbacl are normalized to **`u-…`** (unless already `u-` / `r-` prefixed)—so role grants **must** be written with the `r-` prefix.
 
 Anonymous callers do **not** get `r-*`. Docs that are “open to authenticated users” stay closed to the public.
+
 ---
 
 ## Couch constructs at the ACL boundary
@@ -136,40 +137,41 @@ Membership answers “may this user talk to this DB?” Document fields answer �
 
 ### Normal documents
 
-Application data. ACL is derived from optional fields on the doc itself (see next section). Attachments inherit the parent document’s ACL.
+Application data. ACL is derived from optional `acl:*` fields on the doc itself (see next section). Attachments inherit the document’s ACL.
 
 ### Permission fields (on normal docs)
 
-These are ordinary JSON fields—not a separate doc type. The `_design/acl` map view indexes them into compact r/w/d grants.
+These are ordinary flat JSON fields—not a separate doc type. The `_design/acl` map view indexes them into compact r/w/d grants.
 
-| Field     | Capability                                                                                                       |
-| --------- | ---------------------------------------------------------------------------------------------------------------- |
-| `creator` | Full **r / w / d**. Set at create time to the current user (`"alice"` or `"u-alice"`). Immutable for non-admins. |
-| `owners`  | **r / w** (not delete). May not change `creator` / `owners`. May change `acl` (readers).                         |
-| `acl`     | **read** only.                                                                                                   |
-| `parent`  | Doc id whose ACL is **unioned** (most permissive wins). One level of parent is used.                             |
+| Field         | Type       | Capability                                                                                                                                                                  |
+| ------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `acl:creator` | `string`   | Full **r / w / d**. Set at create time to the current user (`"alice"` or `"u-alice"`). Immutable for non-admins. Sole authority to edit `acl:rwd`, `acl:rw`, `acl:inherit`. |
+| `acl:rwd`     | `string[]` | **r / w / d** (`u-*`, `r-*`). May edit `acl:r`, but cannot change `acl:creator`, `acl:rwd`, `acl:rw`, or `acl:inherit`.                                                     |
+| `acl:rw`      | `string[]` | **r / w** (not delete). May edit `acl:r`, but cannot change `acl:creator`, `acl:rwd`, `acl:rw`, or `acl:inherit`.                                                           |
+| `acl:r`       | `string[]` | **read** only.                                                                                                                                                              |
+| `acl:inherit` | `string`   | Parent doc id whose ACL is **unioned** (most permissive wins). One level of inheritance is used.                                                                            |
 
-**Defaults when none of `creator` / `owners` / `acl` are present:** open **r/w/d** to `r-*` (any authenticated member).
+**Defaults when none of `acl:creator` / `acl:rwd` / `acl:rw` / `acl:r` are present:** open **r/w/d** to `r-*` (any authenticated member).
 
-**Important:** `acl: []` _is_ a grant source (empty readers). That means **no one** gets read via the doc row—useful for hiding design docs. Omitting `acl` is not the same as `acl: []`.
+**Important:** `"acl:r": []` (or `"acl:rw": []` / `"acl:rwd": []`) _is_ an explicit grant source. That means **no one** gets access via the `r-*` fallback—useful for hiding design docs. Omitting `acl:r` is not the same as `"acl:r": []`.
 
-ACL fields are type-checked: `creator` must be a non-empty string, `acl` / `owners` must be arrays of non-empty strings, and `parent` must be a string. Malformed present fields are rejected and index fail-closed. Non-admins cannot add a creator or an empty grant field to an existing open document.
+ACL fields are type-checked: `acl:creator` must be a non-empty string, `acl:rwd` / `acl:rw` / `acl:r` must be arrays of non-empty strings, and `acl:inherit` must be a string. Malformed present fields are rejected and index fail-closed. Non-admins cannot add an `acl:creator` or an empty grant field to an existing open document.
 
-#### Opt-in: require `creator` on create (`ACL_REQUIRE_CREATOR`)
+#### Opt-in: require `acl:creator` on create (`ACL_REQUIRE_CREATOR`)
 
 Set `ACL_REQUIRE_CREATOR=true` when clients must not create unstamped docs (docs that become world-open to every DB member via `r-*`). The proxy bakes this into Couch `_design/acl` `validate_doc_update` on ensure/install:
 
-- Non-admin creates of non-`_design/*` docs without a non-empty `creator` are **forbidden**.
+- Non-admin creates of non-`_design/*` docs without a non-empty `acl:creator` are **forbidden** (`"Document must have an acl:creator."`).
 - `_admin` and `_design/*` are exempt.
 - Already-written unstamped docs stay `r-*` on the map; the flag only blocks **new** holes.
-- Default is `false` (historical create semantics). Flipping the flag bumps the ddoc version so the next ensure rewrites the VDU.
+- Default is `false` (open-create semantics). Flipping the flag bumps the ddoc version (`3.0.0` ↔ `3.1.0`) so the next ensure rewrites the VDU.
 
 ### Design documents
 
-| Doc                   | Role                                                                                                                                                                                                   |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **`_design/acl`**     | Control plane: ACL view, `validate_doc_update`, optional `dbacl` / `restrict`. Typically `acl: []` so non-admins cannot read the body.                                                                 |
-| **Other `_design/*`** | App views, filters, etc. With no grant fields → **read-only** for `r-*`. Non-admins cannot write/delete design docs through the proxy. Use `acl: []` (or explicit grants) if a ddoc must stay private. |
+| Doc                   | Role                                                                                                                                                                                                       |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`_design/acl`**     | Control plane: ACL view, `validate_doc_update`, optional `dbacl` / `restrict`. Uses `"acl:r": []` so non-admins cannot read the body.                                                                      |
+| **Other `_design/*`** | App views, filters, etc. With no grant fields → **read-only** for `r-*`. Non-admins cannot write/delete design docs through the proxy. Use `"acl:r": []` (or explicit grants) if a ddoc must stay private. |
 
 Unsupported / unsafe for non-admins: `_list`, `_show` / `_update` without a doc id, view `reduce`/`group` → **501**. Targeted `_update` handlers require r/w/d because their output can update or delete the document. Prefer filtered views or Mango `_find`.
 
@@ -187,16 +189,17 @@ Used for PouchDB sync checkpoints. After the DB gate, members can read/write `_l
 
 For a non-admin principal matching the listed grant:
 
-| Standing                         | Read                         | Write / update | Delete | Change `acl` | Change `owners` / `creator`                  |
-| -------------------------------- | ---------------------------- | -------------- | ------ | ------------ | -------------------------------------------- |
-| `creator`                        | ✓                            | ✓              | ✓      | ✓            | creator only (owners/acl); creator immutable |
-| `owners`                         | ✓                            | ✓              | ✗      | ✓            | ✗                                            |
-| `acl` (reader)                   | ✓                            | ✗              | ✗      | ✗            | ✗                                            |
-| `r-*` open doc (no grant fields) | ✓                            | ✓              | ✓      | ✗            | ✗                                            |
-| via `parent` only                | union of parent’s grants     | same           | same   | —            | —                                            |
-| via `dbacl` overlay              | extra flags on **every** doc | same           | same   | —            | —                                            |
+| Standing                         | Read                         | Write / update | Delete | Change `acl:r` | Change `acl:rwd` / `acl:rw` / `acl:inherit` | Change `acl:creator` |
+| -------------------------------- | ---------------------------- | -------------- | ------ | -------------- | ------------------------------------------- | -------------------- |
+| `acl:creator`                    | ✓                            | ✓              | ✓      | ✓              | ✓                                           | ✗ (immutable)        |
+| `acl:rwd`                        | ✓                            | ✓              | ✓      | ✓              | ✗                                           | ✗                    |
+| `acl:rw`                         | ✓                            | ✓              | ✗      | ✓              | ✗                                           | ✗                    |
+| `acl:r` (reader)                 | ✓                            | ✗              | ✗      | ✗              | ✗                                           | ✗                    |
+| `r-*` open doc (no grant fields) | ✓                            | ✓              | ✓      | ✗              | ✗                                           | ✗                    |
+| via `acl:inherit` only           | union of parent’s grants     | same           | same   | —              | —                                           | —                    |
+| via `dbacl` overlay              | extra flags on **every** doc | same           | same   | —              | —                                           | —                    |
 
-Server admins always pass. Couch `validate_doc_update` on `_design/acl` also blocks forging `creator` on create and illegal ownership/acl edits. With `ACL_REQUIRE_CREATOR=true`, it additionally rejects creates that omit `creator`. Delete authorization remains in the proxy because Couch's validation function cannot load a parent ACL or the ddoc's `dbacl` overlay.
+Server admins always pass. Couch `validate_doc_update` on `_design/acl` also blocks forging `acl:creator` on create and illegal `acl:*` edits. With `ACL_REQUIRE_CREATOR=true`, it additionally rejects creates that omit `acl:creator`. Delete authorization remains in the proxy because Couch's validation function cannot load a parent ACL or the ddoc's `dbacl` overlay.
 
 ---
 
@@ -242,9 +245,9 @@ Use restrict for coarse API fencing (e.g. hide a private DB, block attachment bu
 
 1. **Ensures** `_design/acl` on app DBs (unless disabled / system DB).
 2. **Indexes** every doc through `views.acl` into an in-memory cache (kept hot via `_changes`).
-3. **Resolves** principal → tokens → r/w/d (doc + parent + `dbacl`).
+3. **Resolves** principal → tokens → r/w/d (doc + `acl:inherit` parent + `dbacl`).
 4. **Filters** list-like APIs (`_all_docs`, views, `_changes`, `_find`, `_bulk_get`, …) so denied rows never leak.
-5. Relies on Couch **`validate_doc_update`** so creator/owners/acl rules hold at write time.
+5. Relies on Couch **`validate_doc_update`** so `acl:creator` / `acl:rwd` / `acl:rw` / `acl:r` / `acl:inherit` rules hold at write time.
 
 If the ACL cache or follower is unhealthy, the proxy **fails closed** (`503`) rather than serving stale grants.
 
@@ -267,26 +270,27 @@ On create (PUT/POST/`_bulk_docs`/Pouch `put`):
 ```json
 {
   "_id": "note-123",
-  "creator": "alice",
+  "acl:creator": "alice",
   "title": "…",
   "body": "…"
 }
 ```
 
-- Always set `creator` to the **authenticated** user (VDU rejects spoofing).
-- Private by default: `creator` alone → only that user (until you add `acl` / `owners`).
-- Shared read: `"acl": ["u-bob", "r-readers"]`.
-- Shared edit: `"owners": ["u-bob"]` (still cannot delete; only creator can).
-- Hierarchy: child docs with `"parent": "folder-1"` inherit the folder’s grants (union).
+- Always set `acl:creator` to the **authenticated** user (VDU rejects spoofing).
+- Private by default: `acl:creator` alone → only that user (until you add `acl:r` / `acl:rw` / `acl:rwd`).
+- Shared read: `"acl:r": ["u-bob", "r-readers"]`.
+- Shared edit (no delete): `"acl:rw": ["u-bob"]`.
+- Shared edit + delete: `"acl:rwd": ["r-moderators"]` (holders may also edit `acl:r`, but cannot change `acl:creator`, `acl:rwd`, `acl:rw`, or `acl:inherit`).
+- Hierarchy: child docs with `"acl:inherit": "folder-1"` inherit the folder’s grants (union).
 
-Omit `creator`/`owners`/`acl` only when you intentionally want **any authenticated member** to fully control the doc. If your app relies on per-document ownership, set `ACL_REQUIRE_CREATOR=true` so unstamped creates are rejected at the Couch VDU.
+Omit `acl:creator` / `acl:rwd` / `acl:rw` / `acl:r` only when you intentionally want **any authenticated member** to fully control the doc. If your app relies on per-document ownership, set `ACL_REQUIRE_CREATOR=true` so unstamped creates are rejected at the Couch VDU.
 
 ### 4. Share by updating grants, not by copying data
 
-Creators (and owners, for `acl`) update the same document:
+Creators (and `acl:rwd` / `acl:rw` holders, for `acl:r`) update the same document:
 
 ```json
-{ "creator": "alice", "acl": ["u-bob", "r-readers"], "body": "…" }
+{ "acl:creator": "alice", "acl:r": ["u-bob", "r-readers"], "body": "…" }
 ```
 
 Revocation is the same write with a narrower list. New proxy reads and filtered changes stop exposing the document immediately after the ACL update. Bytes already copied into an offline/local database cannot be remotely erased; applications must treat client replicas as disclosed data and apply their own local cleanup policy.
@@ -305,7 +309,7 @@ Do not assume a full replica; treat the device as a **partial, ACL-shaped** subs
 
 ### 7. Hide control-plane design docs
 
-Leave `_design/acl` with `acl: []`. For app ddocs that must not be downloadable by clients, set `acl: []` (or explicit admin-only style grants) instead of relying on the default `r-*` read.
+Leave `_design/acl` with `"acl:r": []`. For app ddocs that must not be downloadable by clients, set `"acl:r": []` (or explicit admin-only style grants) instead of relying on the default `r-*` read.
 
 ### 8. Optional bucket policy
 
@@ -316,20 +320,23 @@ Admins edit `_design/acl` to set `dbacl` / `restrict` when you need DB-wide read
 ## Worked patterns
 
 **Personal note (private)**  
-`{ "creator": "alice", … }` — only alice.
+`{ "acl:creator": "alice", … }` — only alice.
 
 **Share read-only with a user**  
-`{ "creator": "alice", "acl": ["u-bob"], … }`
+`{ "acl:creator": "alice", "acl:r": ["u-bob"], … }`
 
-**Share edit with a role**  
-`{ "creator": "alice", "owners": ["r-editors"], … }` — role members may update; only alice deletes.
+**Share edit (no delete) with a role**  
+`{ "acl:creator": "alice", "acl:rw": ["r-editors"], … }` — role members may update and edit `acl:r`; only alice deletes.
+
+**Share full r/w/d with a role**  
+`{ "acl:creator": "alice", "acl:rwd": ["r-moderators"], … }` — role members may read, update, delete, and edit `acl:r`; only alice may change `acl:rwd`, `acl:rw`, or `acl:inherit`.
 
 **Folder + children**  
-Folder: `{ "_id": "folder-1", "creator": "alice", "acl": ["u-bob"] }`  
-Child: `{ "creator": "carol", "parent": "folder-1", … }` — bob can read the child via parent union even if the child has no `acl`.
+Folder: `{ "_id": "folder-1", "acl:creator": "alice", "acl:r": ["u-bob"] }`  
+Child: `{ "acl:creator": "carol", "acl:inherit": "folder-1", … }` — bob can read the child via parent union even if the child has no `acl:r`.
 
 **Team-readable corpus**  
-Either tag docs `"acl": ["r-readers"]`, or set `dbacl._r: ["r-readers"]` once on `_design/acl`.
+Either tag docs `"acl:r": ["r-readers"]`, or set `dbacl._r: ["r-readers"]` once on `_design/acl`.
 
 **Invite-only database**  
 `restrict: { "*": ["u-alice", "u-bob"] }` plus normal doc ACL inside.
@@ -339,8 +346,8 @@ Either tag docs `"acl": ["r-readers"]`, or set `dbacl._r: ["r-readers"]` once on
 ## Client expectations checklist
 
 - Authenticate through Couch session/JWT; send the same credentials to the proxy.
-- On create, set `creator` to the current user; never trust client-supplied creator for others.
-- Use `acl` for readers, `owners` for collaborators, `creator` for lifecycle/delete.
+- On create, set `acl:creator` to the current user; never trust client-supplied `acl:creator` for others.
+- Use `acl:r` for readers, `acl:rw` for editors (no delete), `acl:rwd` for full collaborators (including delete), `acl:creator` for grant authority, and `acl:inherit` for 1-level parent inheritance.
 - Treat `404` on GET as “not visible or missing”; do not retry as a different privilege probe.
 - Prefer keyed queries; tolerate shorter pages after ACL filtering. Custom-view keys never reveal denied row ids.
 - Sync clients: expect partial datasets and filtered live changes.
@@ -352,11 +359,12 @@ Either tag docs `"acl": ["r-readers"]`, or set `dbacl._r: ["r-readers"]` once on
 
 From the ACL map (same rules the proxy resolves):
 
-1. **`creator`** → `_r` + `_w` + `_d` for that user token
-2. **`acl[]`** → `_r` only for each token
-3. **`owners[]`** → `_r` + `_w` for each token
-4. **None of the above** → `r-*` gets `_r/_w/_d` (design docs: `_r` only)
-5. **`parent`** → OR parent’s flags into the child
-6. **`dbacl`** → OR bucket flags onto every doc
+1. **`acl:creator`** → `_r` + `_w` + `_d` for that user token
+2. **`acl:rwd[]`** → `_r` + `_w` + `_d` for each token
+3. **`acl:rw[]`** → `_r` + `_w` for each token
+4. **`acl:r[]`** → `_r` only for each token
+5. **None of the above** → `r-*` gets `_r/_w/_d` (design docs: `_r` only)
+6. **`acl:inherit`** → OR parent’s flags into the child
+7. **`dbacl`** → OR bucket flags onto every doc
 
 That is the entire per-document access model your application should design around.

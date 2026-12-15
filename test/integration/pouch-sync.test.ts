@@ -101,25 +101,36 @@ async function seedAclCorpus(): Promise<Record<string, string>> {
   };
 
   const puts: Array<[string, Record<string, unknown>]> = [
-    [ids.alicePrivate, { creator: "alice", kind: "alice-private", body: "secret" }],
-    [ids.bobReader, { creator: "alice", acl: ["u-bob"], kind: "bob-reader", body: "bob may read" }],
+    [ids.alicePrivate, { "acl:creator": "alice", kind: "alice-private", body: "secret" }],
+    [
+      ids.bobReader,
+      { "acl:creator": "alice", "acl:r": ["u-bob"], kind: "bob-reader", body: "bob may read" },
+    ],
     [
       ids.bobOwner,
-      { creator: "alice", owners: ["u-bob"], kind: "bob-owner", body: "bob may write" },
+      { "acl:creator": "alice", "acl:rw": ["u-bob"], kind: "bob-owner", body: "bob may write" },
     ],
     [
       ids.roleReaders,
       {
-        creator: "alice",
-        acl: ["r-readers"],
+        "acl:creator": "alice",
+        "acl:r": ["r-readers"],
         kind: "role-readers",
         body: "role grant",
       },
     ],
-    [ids.parent, { creator: "alice", acl: ["u-bob"], kind: "parent", body: "parent" }],
-    [ids.child, { creator: "carol", parent: ids.parent, kind: "child", body: "inherits bob read" }],
+    [ids.parent, { "acl:creator": "alice", "acl:r": ["u-bob"], kind: "parent", body: "parent" }],
+    [
+      ids.child,
+      {
+        "acl:creator": "carol",
+        "acl:inherit": ids.parent,
+        kind: "child",
+        body: "inherits bob read",
+      },
+    ],
     [ids.open, { kind: "open", body: "any authenticated user" }],
-    [ids.carolOnly, { creator: "carol", kind: "carol-only", body: "carol private" }],
+    [ids.carolOnly, { "acl:creator": "carol", kind: "carol-only", body: "carol private" }],
   ];
 
   for (const [id, doc] of puts) {
@@ -264,7 +275,7 @@ describe("PouchDB memory sync + ACL", () => {
       expect(alice.has(ids.carolOnly)).toBe(false);
     });
 
-    it("acl[] grants read-only visibility on pull", async () => {
+    it("acl:r grants read-only visibility on pull", async () => {
       const bob = await pullAs(bobJwt);
       expect(bob.has(ids.bobReader)).toBe(true);
       expect(bob.has(ids.bobOwner)).toBe(true);
@@ -279,7 +290,7 @@ describe("PouchDB memory sync + ACL", () => {
       expect(bob.has(ids.roleReaders)).toBe(false);
     });
 
-    it("parent inheritance exposes child on pull", async () => {
+    it("acl:inherit exposes child on pull", async () => {
       const bob = await pullAs(bobJwt);
       const dave = await pullAs(daveJwt);
       expect(bob.has(ids.child)).toBe(true);
@@ -288,7 +299,7 @@ describe("PouchDB memory sync + ACL", () => {
       expect(dave.has(ids.parent)).toBe(false);
     });
 
-    it("open docs (no creator/owners/acl) pull for any authenticated user", async () => {
+    it("open docs (no acl:creator/acl:rwd/acl:rw/acl:r) pull for any authenticated user", async () => {
       const dave = await pullAs(daveJwt);
       expect(dave.has(ids.open)).toBe(true);
       // dave should not see restricted corpus
@@ -297,7 +308,7 @@ describe("PouchDB memory sync + ACL", () => {
       expect(dave.has(ids.carolOnly)).toBe(false);
     });
 
-    it("_design/acl body stays hidden from non-admin pull when acl:[]", async () => {
+    it("_design/acl body stays hidden from non-admin pull when acl:r is []", async () => {
       const bob = await pullAs(bobJwt);
       const local = trackLocal("ddoc-check");
       const remote = trackRemote(remoteWithJwt(bobJwt));
@@ -346,7 +357,7 @@ describe("PouchDB memory sync + ACL", () => {
       expect(body.body).not.toBe("bob-hack");
     });
 
-    it("owner can push updates but cannot delete", async () => {
+    it("acl:rw holder can push updates but cannot delete", async () => {
       const local = trackLocal("push-owner");
       const remote = trackRemote(remoteWithJwt(bobJwt));
       await local.replicate.from(remote);
@@ -369,11 +380,40 @@ describe("PouchDB memory sync + ACL", () => {
       expect(still.status).toBe(200);
     });
 
+    it("acl:rwd holder can push updates and delete via Pouch sync", async () => {
+      const rwdId = `pouch-rwd-${suiteId}`;
+      const put = await putDoc(
+        DB,
+        rwdId,
+        { "acl:creator": "alice", "acl:rwd": ["u-bob"], kind: "bob-rwd", body: "init" },
+        authHeaders("jwt", aliceJwt),
+      );
+      expect(put.ok).toBe(true);
+      await waitForReadable(DB, rwdId, authHeaders("jwt", bobJwt));
+
+      const local = trackLocal("push-rwd");
+      const remote = trackRemote(remoteWithJwt(bobJwt));
+      await local.replicate.from(remote);
+      const doc = (await local.get(rwdId)) as Doc;
+      doc.body = "rwd-edit";
+      await local.put(doc);
+      const push = await local.replicate.to(remote);
+      expect(push.ok).toBe(true);
+
+      const updated = (await local.get(rwdId)) as Doc;
+      await local.remove(updated);
+      const delPush = await local.replicate.to(remote);
+      expect(delPush.ok).toBe(true);
+      expect(delPush.docs_written).toBeGreaterThanOrEqual(1);
+      const gone = await getDoc(DB, rwdId, authHeaders("jwt", aliceJwt));
+      expect(gone.status).toBe(404);
+    });
+
     it("new doc push as authenticated user succeeds (create path)", async () => {
       const local = trackLocal("push-create");
       const remote = trackRemote(remoteWithJwt(bobJwt));
       const id = `bob-created-${suiteId}`;
-      await local.put({ _id: id, creator: "bob", kind: "created", body: "from-pouch" });
+      await local.put({ _id: id, "acl:creator": "bob", kind: "created", body: "from-pouch" });
       const push = await local.replicate.to(remote);
       expect(push.ok).toBe(true);
       await waitForReadable(DB, id, authHeaders("jwt", bobJwt));
@@ -385,7 +425,7 @@ describe("PouchDB memory sync + ACL", () => {
       const local = trackLocal("push-spoof-creator");
       const remote = trackRemote(remoteWithJwt(bobJwt));
       const id = `spoof-${suiteId}`;
-      await local.put({ _id: id, creator: "alice", body: "nope" });
+      await local.put({ _id: id, "acl:creator": "alice", body: "nope" });
       try {
         const push = await local.replicate.to(remote);
         expect(push.docs_written).toBe(0);
@@ -401,7 +441,7 @@ describe("PouchDB memory sync + ACL", () => {
       await putDoc(
         DB,
         id,
-        { creator: "alice", acl: ["u-bob"], kind: "pouch-tomb", body: "temp" },
+        { "acl:creator": "alice", "acl:r": ["u-bob"], kind: "pouch-tomb", body: "temp" },
         authHeaders("jwt", aliceJwt),
       );
       await waitForReadable(DB, id, authHeaders("jwt", bobJwt));
@@ -449,7 +489,7 @@ describe("PouchDB memory sync + ACL", () => {
       expect(have.has(ids.alicePrivate)).toBe(false);
 
       const id = `bidi-new-${suiteId}`;
-      await local.put({ _id: id, creator: "bob", body: "bidi" });
+      await local.put({ _id: id, "acl:creator": "bob", body: "bidi" });
       const again = await local.sync(remote);
       expect(again.push.docs_written).toBeGreaterThanOrEqual(1);
       await waitForReadable(DB, id, authHeaders("jwt", bobJwt));
@@ -476,7 +516,7 @@ describe("PouchDB memory sync + ACL", () => {
       await putDoc(
         DB,
         liveId,
-        { creator: "alice", acl: ["u-bob"], kind: "live", body: "ping" },
+        { "acl:creator": "alice", "acl:r": ["u-bob"], kind: "live", body: "ping" },
         authHeaders("jwt", aliceJwt),
       );
       await waitUntil(

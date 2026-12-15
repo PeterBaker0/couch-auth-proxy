@@ -51,7 +51,7 @@ async function putAppDesign(): Promise<void> {
     headers: { ...adminHeaders(), "Content-Type": "application/json" },
     body: JSON.stringify({
       _id: "_design/app",
-      acl: [],
+      "acl:r": [],
       language: "javascript",
       views: {
         by_kind: {
@@ -93,29 +93,40 @@ describe("security deep edges", () => {
     await putAppDesign();
 
     const seed: Array<[string, Record<string, unknown>]> = [
-      [ids.alicePrivate, { creator: "alice", kind: "private", body: "secret" }],
-      [ids.bobReader, { creator: "alice", acl: ["u-bob"], kind: "reader", body: "bob-read" }],
+      [ids.alicePrivate, { "acl:creator": "alice", kind: "private", body: "secret" }],
+      [
+        ids.bobReader,
+        { "acl:creator": "alice", "acl:r": ["u-bob"], kind: "reader", body: "bob-read" },
+      ],
       [ids.open, { kind: "open", body: "any-auth" }],
       [
         ids.linkedSource,
         {
-          creator: "alice",
-          acl: ["u-bob"],
+          "acl:creator": "alice",
+          "acl:r": ["u-bob"],
           kind: "linked-source",
           linkTo: ids.alicePrivate,
         },
       ],
-      [ids.withAtt, { creator: "alice", acl: ["u-bob"], kind: "att", body: "has-att" }],
-      [ids.secretAtt, { creator: "alice", kind: "secret-att", body: "no-bob" }],
-      [ids.tombstone, { creator: "alice", acl: ["u-bob"], kind: "tomb", body: "will-delete" }],
-      [ids.secretTomb, { creator: "alice", kind: "secret-tomb", body: "bob-never-saw" }],
+      [ids.withAtt, { "acl:creator": "alice", "acl:r": ["u-bob"], kind: "att", body: "has-att" }],
+      [ids.secretAtt, { "acl:creator": "alice", kind: "secret-att", body: "no-bob" }],
+      [
+        ids.tombstone,
+        { "acl:creator": "alice", "acl:r": ["u-bob"], kind: "tomb", body: "will-delete" },
+      ],
+      [ids.secretTomb, { "acl:creator": "alice", kind: "secret-tomb", body: "bob-never-saw" }],
       [
         ids.reloadTomb,
-        { creator: "alice", acl: ["u-bob"], kind: "reload-tomb", body: "reload-delete" },
+        {
+          "acl:creator": "alice",
+          "acl:r": ["u-bob"],
+          kind: "reload-tomb",
+          body: "reload-delete",
+        },
       ],
       [
         ids.reloadSecretTomb,
-        { creator: "alice", kind: "reload-secret-tomb", body: "reload-secret-delete" },
+        { "acl:creator": "alice", kind: "reload-secret-tomb", body: "reload-secret-delete" },
       ],
     ];
     for (const [id, doc] of seed) {
@@ -751,7 +762,7 @@ describe("security deep edges", () => {
         body: JSON.stringify({
           docs: [
             { _id: ids.alicePrivate, _deleted: true, _rev: "1-deadbeefdeadbeefdeadbeefdeadbeef" },
-            { creator: "bob", kind: "bulk-create", body: "ok" },
+            { "acl:creator": "bob", kind: "bulk-create", body: "ok" },
           ],
         }),
       });
@@ -768,9 +779,9 @@ describe("security deep edges", () => {
         DB,
         id,
         {
-          creator: "alice",
-          owners: ["u-bob"],
-          acl: ["u-bob"],
+          "acl:creator": "alice",
+          "acl:rw": ["u-bob"],
+          "acl:r": ["u-bob"],
           kind: "replay-cache",
         },
         authHeaders("jwt", aliceJwt),
@@ -788,7 +799,7 @@ describe("security deep edges", () => {
         },
         body: JSON.stringify({
           new_edits: false,
-          docs: [{ ...doc, acl: ["u-carol"], body: "not-authoritative" }],
+          docs: [{ ...doc, "acl:r": ["u-carol"], body: "not-authoritative" }],
         }),
       });
       expect(replay.ok).toBe(true);
@@ -892,7 +903,7 @@ describe("security deep edges", () => {
     });
 
     it("design-doc attachment on unread ddoc is 404", async () => {
-      // _design/app has acl:[] — not readable to bob
+      // _design/app has acl:r:[] — not readable to bob
       const res = await fetch(`${PROXY}/${DB}/_design/app/some.att`, {
         headers: authHeaders("jwt", bobJwt),
       });
@@ -926,7 +937,7 @@ describe("security deep edges", () => {
       expect([200, 404]).toContain(carolGet.status);
     });
 
-    it("creator spoof via POST /{db} is rejected by VDU", async () => {
+    it("acl:creator spoof via POST /{db} is rejected by VDU", async () => {
       const res = await fetch(`${PROXY}/${DB}`, {
         method: "POST",
         headers: {
@@ -935,7 +946,7 @@ describe("security deep edges", () => {
         },
         body: JSON.stringify({
           _id: `spoof-post-${suiteId}`,
-          creator: "alice",
+          "acl:creator": "alice",
           body: "nope",
         }),
       });
@@ -947,7 +958,7 @@ describe("security deep edges", () => {
       const put = await putDoc(
         DB,
         id,
-        { creator: "alice", acl: ["u-bob"], kind: "revoke", body: "temp" },
+        { "acl:creator": "alice", "acl:r": ["u-bob"], kind: "revoke", body: "temp" },
         authHeaders("jwt", aliceJwt),
       );
       expect(put.ok).toBe(true);
@@ -958,7 +969,7 @@ describe("security deep edges", () => {
       const revoke = await putDoc(
         DB,
         id,
-        { ...doc, acl: ["u-carol"], body: "revoked" },
+        { ...doc, "acl:r": ["u-carol"], body: "revoked" },
         authHeaders("jwt", aliceJwt),
       );
       expect(revoke.ok).toBe(true);
@@ -977,11 +988,11 @@ describe("security deep edges", () => {
         headers: authHeaders("jwt", bobJwt),
       });
       const body = (await changes.json()) as {
-        results: Array<{ id: string; doc?: { body?: string; acl?: string[] } }>;
+        results: Array<{ id: string; doc?: { body?: string; "acl:r"?: string[] } }>;
       };
       for (const row of body.results.filter((r) => r.id === id)) {
         expect(row.doc?.body).not.toBe("revoked");
-        expect(row.doc?.acl).not.toEqual(["u-carol"]);
+        expect(row.doc?.["acl:r"]).not.toEqual(["u-carol"]);
       }
       const find = await fetch(`${PROXY}/${DB}/_find`, {
         method: "POST",

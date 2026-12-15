@@ -68,7 +68,7 @@ describe("partitioned CouchDB 3.5 APIs", () => {
       headers: { ...adminHeaders(), "Content-Type": "application/json" },
       body: JSON.stringify({
         _id: "_design/app",
-        acl: [],
+        "acl:r": [],
         language: "javascript",
         options: { partitioned: true },
         views: {
@@ -81,9 +81,9 @@ describe("partitioned CouchDB 3.5 APIs", () => {
     expect(ddoc.ok, `partition view: ${ddoc.status} ${await ddoc.text()}`).toBe(true);
 
     for (const [id, doc] of [
-      [ids.private, { creator: "alice", kind: "private" }],
-      [ids.shared, { creator: "alice", acl: ["u-bob"], kind: "shared" }],
-      [ids.otherPartition, { creator: "alice", acl: ["u-bob"], kind: "other-partition" }],
+      [ids.private, { "acl:creator": "alice", kind: "private" }],
+      [ids.shared, { "acl:creator": "alice", "acl:r": ["u-bob"], kind: "shared" }],
+      [ids.otherPartition, { "acl:creator": "alice", "acl:r": ["u-bob"], kind: "other-partition" }],
     ] as Array<[string, Record<string, unknown>]>) {
       const put = await putDoc(DB, id, doc, authHeaders("jwt", aliceJwt));
       expect(put.ok, `seed ${id}: ${put.status} ${await put.text()}`).toBe(true);
