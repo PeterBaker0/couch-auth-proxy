@@ -18,7 +18,13 @@ import type { AclRow, DbAclOverlay, RestrictMap } from "./types.js";
 import { ACL_MAP_SOURCE, REQUIRE_CREATOR_FORBIDDEN, buildAclDesignDoc } from "./ddoc.js";
 import { aclRowFromDoc } from "./resolve.js";
 import { AdminClient } from "../couch/adminClient.js";
-import { ChangesFollower, fetchAclRow, fetchAclRows, fetchUpdateSeq } from "./changesFollower.js";
+import {
+  ChangesFollower,
+  fetchAclRow,
+  fetchAclRows,
+  fetchUpdateSeq,
+  type ChangeEvent,
+} from "./changesFollower.js";
 import { isSystemDatabase } from "./names.js";
 import { compileRestrict, type CompiledRestrict } from "./restrict.js";
 import { createLogger, isLevelEnabled } from "../util/log.js";
@@ -325,6 +331,14 @@ export class AclCache {
 
   /** View-first refresh for ids expected to exist (post-write / follower). */
   private async refreshDocsChunk(db: string, state: DbAclState, docIds: string[]): Promise<void> {
+    // For the shipped generated ACL map, reading winning docs directly from
+    // Couch's primary `_all_docs` B-tree avoids triggering JS view-index
+    // rebuilds on every incremental write while returning authoritative winners.
+    if (state.generatedAclMap) {
+      await this.loadGeneratedDocsViaAllDocs(db, state, docIds);
+      return;
+    }
+
     let result;
     try {
       result = await fetchAclRows(this.admin, db, docIds);
@@ -364,8 +378,128 @@ export class AclCache {
     await this.reconcileMissingAclRows(db, state, missing);
   }
 
+  /**
+   * Authoritative primary-B-tree lookup for generated ACL maps (`_all_docs?include_docs=true`).
+   * Handles missing ids, live winners, and deleted tombstones in one round-trip
+   * without invoking CouchDB's JavaScript view indexer.
+   */
+  private async loadGeneratedDocsViaAllDocs(
+    db: string,
+    state: DbAclState,
+    docIds: string[],
+  ): Promise<void> {
+    type AllDocsIncludeDoc = {
+      _id?: string;
+      _rev?: string;
+      _deleted?: boolean;
+      "acl:creator"?: unknown;
+      "acl:rwd"?: unknown;
+      "acl:rw"?: unknown;
+      "acl:r"?: unknown;
+      "acl:inherit"?: unknown;
+    };
+    let meta;
+    try {
+      meta = await this.admin.json<{
+        rows?: Array<{
+          error?: string;
+          value?: { rev?: string; deleted?: boolean };
+          doc?: AllDocsIncludeDoc | null;
+        }>;
+      }>(`/${encodeURIComponent(db)}/_all_docs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        query: { include_docs: "true" },
+        body: JSON.stringify({ keys: docIds }),
+      });
+    } catch (err) {
+      const message = `ACL row unavailable in ${db}: ${String(err)}`;
+      this.markUnavailable(state, message);
+      throw new AclUnavailableError(message);
+    }
+    if (!meta.ok) {
+      const message = `ACL row unavailable in ${db}: ${meta.status}`;
+      this.markUnavailable(state, message);
+      throw new AclUnavailableError(message);
+    }
+
+    const bodyRows = meta.body.rows ?? [];
+    const deleted: Array<{ id: string; rev?: string }> = [];
+
+    for (let index = 0; index < docIds.length; index++) {
+      const id = docIds[index]!;
+      const row = bodyRows[index];
+      if (!row || row.error === "not_found") {
+        state.acl.delete(id);
+        state.tombstones?.delete(id);
+        if (isLevelEnabled("verbose")) {
+          log.verbose("ensureDocs", { db, docId: id, reason: "all-docs-missing" });
+        }
+        continue;
+      }
+      if (row.value?.deleted) {
+        deleted.push({ id, rev: row.value.rev });
+        continue;
+      }
+      const doc = row.doc;
+      if (doc && doc._id && !doc._deleted) {
+        state.acl.set(
+          id,
+          aclRowFromDoc({
+            _id: doc._id,
+            _rev: doc._rev ?? row.value?.rev,
+            ...(Object.hasOwn(doc, "acl:creator") ? { "acl:creator": doc["acl:creator"] } : {}),
+            ...(Object.hasOwn(doc, "acl:rwd") ? { "acl:rwd": doc["acl:rwd"] } : {}),
+            ...(Object.hasOwn(doc, "acl:rw") ? { "acl:rw": doc["acl:rw"] } : {}),
+            ...(Object.hasOwn(doc, "acl:r") ? { "acl:r": doc["acl:r"] } : {}),
+            ...(Object.hasOwn(doc, "acl:inherit") ? { "acl:inherit": doc["acl:inherit"] } : {}),
+          }),
+        );
+        state.tombstones?.delete(id);
+        continue;
+      }
+      // Fallback when doc body wasn't embedded (e.g. unit-test mocks).
+      try {
+        const live = await this.aclRowFromLiveDoc(db, id, row.value?.rev);
+        if (live) {
+          state.acl.set(id, live);
+          state.tombstones?.delete(id);
+          continue;
+        }
+      } catch (err) {
+        const message = `Live document ACL unavailable in ${db}: ${String(err)}`;
+        this.markUnavailable(state, message);
+        throw new AclUnavailableError(message);
+      }
+      const message = `ACL row unavailable in ${db}: live document ${id} missing body`;
+      this.markUnavailable(state, message);
+      throw new AclUnavailableError(message);
+    }
+
+    for (const { id, rev } of deleted) {
+      let recovered: AclRow | undefined;
+      try {
+        recovered = await this.recoverAclFromDeletedDoc(db, id, rev);
+      } catch (err) {
+        const message = `Deleted ACL unavailable in ${db}: ${String(err)}`;
+        this.markUnavailable(state, message);
+        throw new AclUnavailableError(message);
+      }
+      state.acl.set(id, { ...(recovered ?? this.deniedTombstoneRow(rev)), deleted: true });
+      (state.tombstones ??= new Set()).add(id);
+      if (isLevelEnabled("verbose")) {
+        log.verbose("ensureDocs", { db, docId: id, reason: "deleted-tombstone", rev });
+      }
+    }
+  }
+
   /** Existence-first ensure for pre-authorization of possibly-new ids. */
   private async ensureDocsChunk(db: string, state: DbAclState, docIds: string[]): Promise<void> {
+    if (state.generatedAclMap) {
+      await this.loadGeneratedDocsViaAllDocs(db, state, docIds);
+      return;
+    }
+
     let meta;
     try {
       meta = await this.admin.json<{
@@ -828,6 +962,9 @@ export class AclCache {
         onChange: async (change) => {
           await this.applyChange(db, state, change.id, change.deleted, change.rev);
         },
+        onChanges: async (changes) => {
+          await this.applyChanges(db, state, changes);
+        },
         onError: () => {
           state.followerUp = false;
           log.warn("follower marked down", { db });
@@ -849,6 +986,44 @@ export class AclCache {
     state.followerUp = false;
     log.debug("starting follower", { db, since });
     follower.start();
+  }
+
+  /**
+   * Apply a batch of consecutive change events from the follower.
+   * Live non-ddoc changes whose exact `_rev` is already cached for the shipped
+   * ACL map are skipped (immutable revision); remaining live ids are refreshed
+   * in one batched call. `_design/acl` reloads and deletes flush pending live
+   * batches first to preserve sequence order.
+   */
+  private async applyChanges(
+    db: string,
+    state: DbAclState,
+    changes: readonly ChangeEvent[],
+  ): Promise<void> {
+    const liveIds: string[] = [];
+    const flushLive = async () => {
+      if (liveIds.length === 0) return;
+      const batch = liveIds.splice(0, liveIds.length);
+      for (let i = 0; i < batch.length; i += ACL_REFRESH_BATCH_SIZE) {
+        await this.refreshDocsChunk(db, state, batch.slice(i, i + ACL_REFRESH_BATCH_SIZE));
+      }
+    };
+
+    for (const change of changes) {
+      if (change.id === "_design/acl" || change.deleted) {
+        await flushLive();
+        await this.applyChange(db, state, change.id, change.deleted, change.rev);
+        continue;
+      }
+      if (state.generatedAclMap && change.rev) {
+        const existing = state.acl.get(change.id);
+        if (existing && !existing.deleted && existing.s === change.rev) {
+          continue;
+        }
+      }
+      liveIds.push(change.id);
+    }
+    await flushLive();
   }
 
   /**
@@ -910,6 +1085,18 @@ export class AclCache {
         state.acl.set(id, { ...retained, deleted: true });
         (state.tombstones ??= new Set()).add(id);
       }
+      return;
+    }
+
+    if (state.generatedAclMap && rev) {
+      const existing = state.acl.get(id);
+      if (existing && !existing.deleted && existing.s === rev) {
+        return;
+      }
+    }
+
+    if (state.generatedAclMap) {
+      await this.loadGeneratedDocsViaAllDocs(db, state, [id]);
       return;
     }
 

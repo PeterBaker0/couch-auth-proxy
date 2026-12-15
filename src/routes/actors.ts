@@ -131,10 +131,22 @@ function retainTombstoneAfterRefresh(
   }
 }
 
+/** Extract unquoted CouchDB document `_rev` from an `ETag` response header. */
+function extractEtagRev(res: Response): string | undefined {
+  let etag = res.headers.get("etag");
+  if (!etag) return undefined;
+  etag = etag.trim();
+  if (etag.startsWith("W/")) etag = etag.slice(2);
+  if (etag.length >= 2 && etag.startsWith('"') && etag.endsWith('"')) {
+    etag = etag.slice(1, -1);
+  }
+  return etag || undefined;
+}
+
 /**
  * For the shipped generated ACL map, a successful JSON write's body matches the
  * view emit — apply it locally and skip an admin round-trip. Still refresh from
- * the view for `new_edits:false`, custom maps, deletes without a retained row,
+ * Couch for `new_edits:false`, custom maps, deletes without a retained row,
  * or when no body was buffered (COPY / admin passthrough).
  */
 function tryOptimisticWriteAcl(
@@ -143,17 +155,18 @@ function tryOptimisticWriteAcl(
   doc: Record<string, unknown> | undefined,
   deleting: boolean,
   newEditsFalse: boolean,
+  writtenRev?: string,
 ): boolean {
   if (!state.generatedAclMap || newEditsFalse) return false;
   if (deleting) {
     const retained = state.acl.get(id);
     if (!retained) return false;
-    state.acl.set(id, { ...retained, deleted: true });
+    state.acl.set(id, { ...retained, ...(writtenRev ? { s: writtenRev } : {}), deleted: true });
     (state.tombstones ??= new Set()).add(id);
     return true;
   }
   if (!doc || typeof doc !== "object") return false;
-  const rev = typeof doc._rev === "string" ? doc._rev : undefined;
+  const rev = writtenRev ?? (typeof doc._rev === "string" ? doc._rev : undefined);
   state.acl.set(
     id,
     aclRowFromDoc({
@@ -171,7 +184,7 @@ function tryOptimisticWriteAcl(
 }
 
 /**
- * Refresh an accepted write from Couch's authoritative ACL view. Submitted
+ * Refresh an accepted write from Couch's authoritative ACL state. Submitted
  * bodies are not authoritative for `new_edits:false`, conflicts, or custom
  * ACL maps. Preserve the prior row only when a winning delete removes it.
  */
@@ -183,9 +196,19 @@ async function refreshWrittenDoc(
   options?: {
     doc?: Record<string, unknown>;
     newEditsFalse?: boolean;
+    writtenRev?: string;
   },
 ): Promise<void> {
-  if (tryOptimisticWriteAcl(state, id, options?.doc, deleting, options?.newEditsFalse === true)) {
+  if (
+    tryOptimisticWriteAcl(
+      state,
+      id,
+      options?.doc,
+      deleting,
+      options?.newEditsFalse === true,
+      options?.writtenRev,
+    )
+  ) {
     return;
   }
   const retained = state.acl.get(id);
@@ -199,11 +222,16 @@ async function refreshWrittenDoc(
   retainTombstoneAfterRefresh(state, id, retained, deleting);
 }
 
-/** Batched post-write refresh for `_bulk_docs` (one multi-key view POST). */
+/** Batched post-write refresh for `_bulk_docs` (one batched admin lookup). */
 async function refreshWrittenDocs(
   c: AppContext,
   state: DbAclState,
-  writes: Array<{ id: string; deleting: boolean; doc?: Record<string, unknown> }>,
+  writes: Array<{
+    id: string;
+    deleting: boolean;
+    doc?: Record<string, unknown>;
+    writtenRev?: string;
+  }>,
   newEditsFalse: boolean,
 ): Promise<void> {
   if (writes.length === 0) return;
@@ -214,7 +242,16 @@ async function refreshWrittenDocs(
     retained: ReturnType<DbAclState["acl"]["get"]>;
   }> = [];
   for (const write of writes) {
-    if (tryOptimisticWriteAcl(state, write.id, write.doc, write.deleting, newEditsFalse)) {
+    if (
+      tryOptimisticWriteAcl(
+        state,
+        write.id,
+        write.doc,
+        write.deleting,
+        newEditsFalse,
+        write.writtenRev,
+      )
+    ) {
       continue;
     }
     needRefresh.push({
@@ -477,13 +514,16 @@ export const actors: Record<string, Actor> = {
       await next();
       return;
     }
+    const principal = c.get("principal");
     if (!validDocumentId(c, id)) {
-      if (c.get("principal").admin) return forwardToCouch(c, c.get("config"));
+      if (principal.admin) return forwardToCouch(c, c.get("config"));
       logDecision("doc", { decision: "deny", reason: "invalid-doc-id", docId: id, db: state.name });
       return couchError("not_found", "Unsupported endpoint.", 404);
     }
-    await ensureDocRow(c.get("aclCache"), state, id);
-    const principal = c.get("principal");
+    if (!principal.admin) {
+      const pending = ensureDocRow(c.get("aclCache"), state, id);
+      if (pending) await pending;
+    }
     const allowed = canRead(state, principal, id);
     logDecision(
       "doc",
@@ -565,7 +605,10 @@ export const actors: Record<string, Actor> = {
         });
         return couchError("not_found", "Unsupported endpoint.", 404);
       }
-      await ensureDocRow(c.get("aclCache"), state, id);
+      if (!principal.admin) {
+        const pending = ensureDocRow(c.get("aclCache"), state, id);
+        if (pending) await pending;
+      }
       const flags = flagsForDoc(state, principal, id);
       const allowed = deleting ? flags._d : flags._w;
       logDecision(
@@ -609,6 +652,7 @@ export const actors: Record<string, Actor> = {
         await refreshWrittenDoc(c, state, id, deleting, {
           doc: parsedDoc,
           newEditsFalse,
+          writtenRev: extractEtagRev(upstream),
         });
       }
       return toClientResponseFromCouch(upstream, config);
@@ -630,8 +674,9 @@ export const actors: Record<string, Actor> = {
       await next();
       return;
     }
+    const principal = c.get("principal");
     if (!validDocumentId(c, id)) {
-      if (c.get("principal").admin) return forwardToCouch(c, c.get("config"));
+      if (principal.admin) return forwardToCouch(c, c.get("config"));
       logDecision("docDelete", {
         decision: "deny",
         reason: "invalid-doc-id",
@@ -640,8 +685,10 @@ export const actors: Record<string, Actor> = {
       });
       return couchError("not_found", "Unsupported endpoint.", 404);
     }
-    await ensureDocRow(c.get("aclCache"), state, id);
-    const principal = c.get("principal");
+    if (!principal.admin) {
+      const pending = ensureDocRow(c.get("aclCache"), state, id);
+      if (pending) await pending;
+    }
     const allowed = canDelete(state, principal, id);
     logDecision(
       "docDelete",
@@ -937,14 +984,19 @@ export const actors: Record<string, Actor> = {
       requestBodyJson?.key != null;
     const preserveDenied = hasKeys && !isView;
     // Warm cold ACL rows before sync canRead — same race as `_changes`.
-    const warmIds: string[] = [];
-    for (const row of body.rows ?? []) {
-      const rowId = row.id ?? row.doc?._id;
-      if (typeof rowId === "string" && rowId) warmIds.push(rowId);
-      const embeddedId = row.doc?._id;
-      if (typeof embeddedId === "string" && embeddedId) warmIds.push(embeddedId);
+    if (!principal.admin) {
+      const warmIds: string[] = [];
+      for (const row of body.rows ?? []) {
+        const rowId = row.id ?? row.doc?._id;
+        if (typeof rowId === "string" && rowId) warmIds.push(rowId);
+        const embeddedId = row.doc?._id;
+        if (typeof embeddedId === "string" && embeddedId && embeddedId !== rowId) {
+          warmIds.push(embeddedId);
+        }
+      }
+      const pending = ensureDocRows(c.get("aclCache"), state, warmIds);
+      if (pending) await pending;
     }
-    await ensureDocRows(c.get("aclCache"), state, warmIds);
     const filtered = profileSync("filter", () =>
       filterRows(state, principal, body, {
         preserveDenied,
@@ -1038,16 +1090,19 @@ export const actors: Record<string, Actor> = {
       return couchError("bad_request", "Invalid format.", 400);
     }
 
-    const cache = c.get("aclCache");
-    await ensureDocRows(
-      cache,
-      state,
-      (body.docs ?? [])
-        .filter((doc) => doc && typeof doc._id === "string" && validDocumentId(c, doc._id))
-        .map((doc) => doc._id!),
-    );
-
     const principal = c.get("principal");
+    if (!principal.admin) {
+      const cache = c.get("aclCache");
+      const bulkIds: string[] = [];
+      for (const doc of body.docs ?? []) {
+        if (doc && typeof doc._id === "string" && validDocumentId(c, doc._id)) {
+          bulkIds.push(doc._id);
+        }
+      }
+      const pending = ensureDocRows(cache, state, bulkIds);
+      if (pending) await pending;
+    }
+
     const filtered = profileSync("filter", () =>
       filterBulkDocs(state, principal, body, (id) => validDocumentId(c, id)),
     );
@@ -1086,14 +1141,25 @@ export const actors: Record<string, Actor> = {
     const newEditsFalse = String(body.new_edits) === "false";
     results = normalizeBulkResults(filtered.allowed, results, newEditsFalse);
     const writtenIds = new Set<string>();
-    const writes: Array<{ id: string; deleting: boolean; doc?: Record<string, unknown> }> = [];
-    for (const doc of filtered.allowed) {
-      if (typeof doc._id !== "string" || writtenIds.has(doc._id)) continue;
-      writtenIds.add(doc._id);
+    const writes: Array<{
+      id: string;
+      deleting: boolean;
+      doc?: Record<string, unknown>;
+      writtenRev?: string;
+    }> = [];
+    for (let i = 0; i < filtered.allowed.length; i++) {
+      const doc = filtered.allowed[i]!;
+      const res = results[i];
+      if (!newEditsFalse && res && res.error != null) continue;
+      const id =
+        typeof doc._id === "string" ? doc._id : typeof res?.id === "string" ? res.id : undefined;
+      if (!id || writtenIds.has(id)) continue;
+      writtenIds.add(id);
       writes.push({
-        id: doc._id,
+        id,
         deleting: doc._deleted === true,
         doc: doc as Record<string, unknown>,
+        writtenRev: typeof res?.rev === "string" ? res.rev : undefined,
       });
     }
     await refreshWrittenDocs(c, state, writes, newEditsFalse);
@@ -1117,21 +1183,24 @@ export const actors: Record<string, Actor> = {
       }
       throw err;
     }
-    let requestedIds: string[] = [];
-    try {
-      const request = JSON.parse(requestBodyText || "null") as {
-        docs?: Array<{ id?: unknown }>;
-      } | null;
-      if (request && Array.isArray(request.docs)) {
-        requestedIds = request.docs
-          .map((doc) => doc?.id)
-          .filter((id): id is string => typeof id === "string" && validDocumentId(c, id));
+    const principal = c.get("principal");
+    if (!principal.admin) {
+      let requestedIds: string[] = [];
+      try {
+        const request = JSON.parse(requestBodyText || "null") as {
+          docs?: Array<{ id?: unknown }>;
+        } | null;
+        if (request && Array.isArray(request.docs)) {
+          requestedIds = request.docs
+            .map((doc) => doc?.id)
+            .filter((id): id is string => typeof id === "string" && validDocumentId(c, id));
+        }
+      } catch {
+        // Let Couch return its native malformed-body response.
       }
-    } catch {
-      // Let Couch return its native malformed-body response.
+      const pending = ensureDocRows(c.get("aclCache"), state, requestedIds);
+      if (pending) await pending;
     }
-    const cache = c.get("aclCache");
-    await ensureDocRows(cache, state, requestedIds);
 
     const upstream = await fetchFromCouch(c, config, {
       body: requestBodyText,
@@ -1152,7 +1221,6 @@ export const actors: Record<string, Actor> = {
       }
       throw err;
     }
-    const principal = c.get("principal");
     const filtered = profileSync("filter", () => filterBulkGet(state, principal, body));
     logDecision("bulkGet", {
       decision: "filter",
@@ -1182,13 +1250,15 @@ export const actors: Record<string, Actor> = {
       }
       return couchError("bad_request", "Invalid format.", 400);
     }
-    const cache = c.get("aclCache");
-    await ensureDocRows(
-      cache,
-      state,
-      Object.keys(body).filter((id) => validDocumentId(c, id)),
-    );
     const principal = c.get("principal");
+    if (!principal.admin) {
+      const revsIds: string[] = [];
+      for (const id of Object.keys(body)) {
+        if (validDocumentId(c, id)) revsIds.push(id);
+      }
+      const pending = ensureDocRows(c.get("aclCache"), state, revsIds);
+      if (pending) await pending;
+    }
     const filtered = profileSync("filter", () =>
       filterRevsObject(state, principal, body, (id) => validDocumentId(c, id)),
     );
@@ -1337,13 +1407,14 @@ export const actors: Record<string, Actor> = {
     }
     const principal = c.get("principal");
     // Warm cold ACL rows before sync canRead — same race as `_changes`.
-    await ensureDocRows(
-      c.get("aclCache"),
-      state,
-      (body.docs ?? [])
-        .map((doc) => doc._id)
-        .filter((id): id is string => typeof id === "string" && id.length > 0),
-    );
+    if (!principal.admin) {
+      const findIds: string[] = [];
+      for (const doc of body.docs ?? []) {
+        if (typeof doc._id === "string" && doc._id.length > 0) findIds.push(doc._id);
+      }
+      const pending = ensureDocRows(c.get("aclCache"), state, findIds);
+      if (pending) await pending;
+    }
     const filtered = profileSync("filter", () => filterFindDocs(state, principal, body));
     logDecision("find", {
       decision: "filter",

@@ -27,6 +27,8 @@ export type ChangeEvent = {
 /** Callbacks wired by `AclCache` when starting a per-DB follower. */
 export type ChangesFollowerHandlers = {
   onChange: (change: ChangeEvent) => Promise<void>;
+  /** Optional batched change handler (consecutive events from one chunk). */
+  onChanges?: (changes: ChangeEvent[]) => Promise<void>;
   /** Feed connection lost / request failed — ACL must fail closed until onUp. */
   onError?: (err: unknown) => void;
   /** Continuous feed successfully opened (including after reconnect). */
@@ -131,17 +133,34 @@ export class ChangesFollower {
     let buffer = "";
     let caughtUp = false;
 
+    const flushBatch = async (batch: ChangeEvent[]): Promise<void> => {
+      if (batch.length === 0) return;
+      if (this.handlers.onChanges) {
+        await this.handlers.onChanges(batch);
+        // Advance only after the entire batch succeeds — never skip a failed refresh.
+        this.since = batch[batch.length - 1]!.seq;
+      } else {
+        for (const change of batch) {
+          await this.handlers.onChange(change);
+          this.since = change.seq;
+        }
+      }
+      batch.length = 0;
+    };
+
     while (this.running) {
       const { done, value } = await reader.read();
       if (done) {
         throw new Error(`_changes ${this.db}: feed ended`);
       }
       buffer += decoder.decode(value, { stream: true });
+      const batch: ChangeEvent[] = [];
       let newlineIndex: number;
       while ((newlineIndex = buffer.indexOf("\n")) >= 0) {
         const line = buffer.slice(0, newlineIndex).trim();
         buffer = buffer.slice(newlineIndex + 1);
         if (!line) {
+          await flushBatch(batch);
           // Couch writes queued changes before the first heartbeat. Treat that
           // heartbeat as the catch-up barrier for the snapshot loaded earlier.
           if (!caughtUp) {
@@ -164,6 +183,7 @@ export class ChangesFollower {
           continue;
         }
         if (obj.last_seq != null) {
+          await flushBatch(batch);
           this.since = String(obj.last_seq);
           continue;
         }
@@ -179,15 +199,14 @@ export class ChangesFollower {
             rev,
           });
         }
-        await this.handlers.onChange({
+        batch.push({
           id: obj.id,
           seq: nextSeq,
           deleted: !!obj.deleted,
           rev,
         });
-        // Never skip a failed ACL refresh on reconnect.
-        this.since = nextSeq;
       }
+      await flushBatch(batch);
     }
   }
 }

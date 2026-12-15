@@ -123,36 +123,69 @@ export async function canReadEnsured(
 
 /**
  * Ensure the ACL row (and parent row, if any) is present before single-doc checks.
- * Fetches missing rows via the admin ACL view — opaque-seq safe (keyed by id).
+ * Fast-paths synchronously when the row (and any non-deleted parent) is already cached.
  */
-export async function ensureDocRow(
+export function ensureDocRow(
   cache: AclCache,
   state: DbAclState,
   docId: string,
-): Promise<void> {
-  await ensureDocRows(cache, state, [docId]);
+): Promise<void> | void {
+  if (state.noacl || !docId || docId.startsWith("_local/")) return;
+  const row = state.acl.get(docId);
+  if (row) {
+    if (!row.p) return;
+    const parent = state.acl.get(row.p);
+    if (parent && !parent.deleted) return;
+  }
+  return ensureDocRows(cache, state, [docId]);
 }
 
 /**
- * Ensure many ACL rows (and their parents) are present, using batched view
- * fetches. Fail-closed: view/admin errors propagate as `AclUnavailableError`.
+ * Ensure many ACL rows (and their parents) are present, using batched fetches.
+ * Fail-closed: view/admin errors propagate as `AclUnavailableError`.
+ * Fast-paths with zero allocations when all ids and their parents are already cached.
  */
-export async function ensureDocRows(
+export function ensureDocRows(
   cache: AclCache,
   state: DbAclState,
   ids: Iterable<string>,
-): Promise<void> {
+): Promise<void> | void {
   if (state.noacl) return;
-  // `_local/*` never appears in the ACL view; keyed `_all_docs` can still report
-  // them as live winners, and reconcile would fail closed. Listings keep the
-  // missing-row deny; individual `_local` CRUD uses the DB-gated pipe actor.
-  const unique = [...new Set(ids)].filter(
-    (id) => typeof id === "string" && id.length > 0 && !id.startsWith("_local/"),
-  );
-  if (unique.length === 0) return;
+  let missingSet: Set<string> | undefined;
+  let parentSet: Set<string> | undefined;
 
-  const missing = unique.filter((id) => !state.acl.has(id));
-  if (missing.length > 0) {
+  for (const id of ids) {
+    // `_local/*` never appears in the ACL view; keyed `_all_docs` can still report
+    // them as live winners, and reconcile would fail closed. Listings keep the
+    // missing-row deny; individual `_local` CRUD uses the DB-gated pipe actor.
+    if (typeof id !== "string" || id.length === 0 || id.startsWith("_local/")) continue;
+    const row = state.acl.get(id);
+    if (!row) {
+      (missingSet ??= new Set()).add(id);
+      continue;
+    }
+    if (row.p) {
+      const parent = state.acl.get(row.p);
+      // Refresh missing parents and parents still marked deleted — a recreate may
+      // have cleared the tombstone in Couch while the cache lagged.
+      if (!parent || parent.deleted) {
+        (parentSet ??= new Set()).add(row.p);
+      }
+    }
+  }
+
+  if (!missingSet && !parentSet) return;
+  return ensureDocRowsSlow(cache, state, missingSet, parentSet);
+}
+
+async function ensureDocRowsSlow(
+  cache: AclCache,
+  state: DbAclState,
+  missingSet: Set<string> | undefined,
+  parentSet: Set<string> | undefined,
+): Promise<void> {
+  if (missingSet && missingSet.size > 0) {
+    const missing = [...missingSet];
     if (isLevelEnabled("verbose")) {
       log.verbose("ensureDocRows refresh", {
         db: state.name,
@@ -161,26 +194,25 @@ export async function ensureDocRows(
       });
     }
     await cache.ensureDocs(state.name, missing);
-  }
 
-  const parents = new Set<string>();
-  for (const id of unique) {
-    const row = state.acl.get(id);
-    if (!row?.p) continue;
-    const parent = state.acl.get(row.p);
-    // Refresh missing parents and parents still marked deleted — a recreate may
-    // have cleared the tombstone in Couch while the cache lagged.
-    if (!parent || parent.deleted) {
-      parents.add(row.p);
+    for (const id of missing) {
+      const row = state.acl.get(id);
+      if (!row?.p) continue;
+      const parent = state.acl.get(row.p);
+      if (!parent || parent.deleted) {
+        (parentSet ??= new Set()).add(row.p);
+      }
     }
   }
-  if (parents.size === 0) return;
+
+  if (!parentSet || parentSet.size === 0) return;
+  const parents = [...parentSet];
   if (isLevelEnabled("verbose")) {
     log.verbose("ensureDocRows refresh", {
       db: state.name,
-      count: parents.size,
+      count: parents.length,
       reason: "missing-or-deleted-parent",
     });
   }
-  await cache.ensureDocs(state.name, [...parents]);
+  await cache.ensureDocs(state.name, parents);
 }
