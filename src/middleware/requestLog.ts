@@ -17,7 +17,6 @@ const log = createLogger("http");
 export function requestLog() {
   return createMiddleware<AppEnv>(async (c, next) => {
     const id = c.req.header("x-request-id") || requestId();
-    c.header("X-Request-Id", id);
     const start = Date.now();
     if (isLevelEnabled("verbose")) {
       log.verbose("request start", {
@@ -28,6 +27,7 @@ export function requestLog() {
       });
     }
     await next();
+    c.res.headers.set("X-Request-Id", id);
     const durationMs = Date.now() - start;
     const principal = c.get("principal");
     const fields: Record<string, unknown> = {

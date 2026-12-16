@@ -53,8 +53,6 @@ export function rateLimit() {
     }
     bucket.count += 1;
     const remaining = Math.max(0, cfg.perIpMaxRequests - bucket.count);
-    c.header("X-RateLimit-Limit", String(cfg.perIpMaxRequests));
-    c.header("X-RateLimit-Remaining", String(remaining));
     if (bucket.count > cfg.perIpMaxRequests) {
       log.warn("per-IP rate limit exceeded", {
         ip,
@@ -62,7 +60,14 @@ export function rateLimit() {
         maxRequests: cfg.perIpMaxRequests,
         path: c.req.path,
       });
-      return c.json({ error: "too_many_requests", reason: "rate limit" }, 429);
+      return new Response(JSON.stringify({ error: "too_many_requests", reason: "rate limit" }), {
+        status: 429,
+        headers: {
+          "Content-Type": "application/json; charset=UTF-8",
+          "X-RateLimit-Limit": String(cfg.perIpMaxRequests),
+          "X-RateLimit-Remaining": String(remaining),
+        },
+      });
     }
 
     // Opportunistic cleanup so the map cannot grow without bound.
@@ -73,5 +78,7 @@ export function rateLimit() {
     }
 
     await next();
+    c.res.headers.set("X-RateLimit-Limit", String(cfg.perIpMaxRequests));
+    c.res.headers.set("X-RateLimit-Remaining", String(remaining));
   });
 }

@@ -7,13 +7,13 @@
  * composes the HTTP surface.
  */
 import { Hono } from "hono";
-import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
 import type { AppConfig } from "./config.js";
 import { AclCache, AclUnavailableError } from "./acl/cache.js";
 import { compileAccessPolicy, type CompiledAccessPolicy } from "./acl/envAccessPolicy.js";
 import { SessionResolver } from "./auth/session.js";
 import { withPrincipal, withServices, type AppEnv } from "./middleware/context.js";
+import { corsMiddleware } from "./middleware/cors.js";
 import { rateLimit } from "./middleware/rateLimit.js";
 import { requestLog } from "./middleware/requestLog.js";
 import { bodyLimit } from "./middleware/bodyLimit.js";
@@ -68,46 +68,12 @@ export function createApp(services: AppServices): Hono<AppEnv> {
     }),
   );
   app.use("*", requestLog());
-  app.use("*", rateLimit());
+  if (services.config.rateLimit.enabled) {
+    app.use("*", rateLimit());
+  }
   app.use("*", bodyLimit());
 
-  app.use(
-    "*",
-    cors({
-      origin: (origin) => {
-        const allowed = services.config.cors.origins;
-        // Empty allowlist: do not reflect Origin (same-origin / non-CORS only).
-        if (!allowed.length) return "";
-        if (!origin) return "";
-        return allowed.includes(origin) ? origin : "";
-      },
-      credentials: services.config.cors.allowCredentials,
-      allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "COPY"],
-      allowHeaders: [
-        "Content-Type",
-        "Authorization",
-        "Accept",
-        "Destination",
-        "If-Match",
-        "If-None-Match",
-        "Range",
-        "Content-Range",
-        "X-Couch-Full-Commit",
-      ],
-      exposeHeaders: [
-        "Content-Type",
-        "Content-Range",
-        "Accept-Ranges",
-        "Server",
-        "ETag",
-        "Location",
-        "X-Couch-Id",
-        "X-Couch-Request-ID",
-        "X-Request-Id",
-      ],
-      maxAge: 86400,
-    }),
-  );
+  app.use("*", corsMiddleware(services.config.cors));
 
   app.use("*", withPrincipal());
 

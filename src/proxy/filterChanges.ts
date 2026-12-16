@@ -13,7 +13,11 @@
 import type { Principal } from "../auth/types.js";
 import type { AclCache, DbAclState } from "../acl/cache.js";
 import { canRead, ensureDocRows } from "../acl/lookup.js";
-import { BodyTooLargeError, limitBytes } from "../util/limitStream.js";
+import {
+  BodyTooLargeError,
+  readResponseTextLimited,
+  readStreamTextLimited,
+} from "../util/limitStream.js";
 import { createLogger, isLevelEnabled } from "../util/log.js";
 import { addProfileMs } from "../util/profile.js";
 
@@ -297,6 +301,103 @@ function filterLineFeed(
   });
 }
 
+/**
+ * Filter a parsed/raw normal or longpoll JSON `_changes` payload by read ACL
+ * and return the filtered JSON string directly (avoiding a `ReadableStream`
+ * wrapper so `@hono/node-server` uses its fast buffered response path).
+ */
+export async function filterJsonChangesText(
+  upstream: Response,
+  cache: AclCache,
+  state: DbAclState,
+  principal: Principal,
+  maxBytes: number,
+): Promise<string> {
+  const text = await readResponseTextLimited(upstream, maxBytes);
+  return filterJsonChangesPayload(text, cache, state, principal);
+}
+
+export async function filterJsonChangesPayload(
+  text: string,
+  cache: AclCache,
+  state: DbAclState,
+  principal: Principal,
+): Promise<string> {
+  const t0 = performance.now();
+  let body: {
+    results?: ChangeLine[];
+    last_seq?: unknown;
+    pending?: unknown;
+    [k: string]: unknown;
+  };
+  try {
+    body = JSON.parse(text) as typeof body;
+  } catch {
+    throw new Error("invalid _changes JSON");
+  }
+  const upstreamResults = body.results ?? [];
+  let missing: string[] | undefined;
+  if (!principal.admin && !state.noacl) {
+    for (let i = 0; i < upstreamResults.length; i++) {
+      const id = upstreamResults[i]!.id;
+      if (typeof id === "string" && id.length > 0 && !id.startsWith("_local/")) {
+        const row = state.acl.get(id);
+        if (!row) {
+          (missing ??= []).push(id);
+        } else if (row.p) {
+          const parent = state.acl.get(row.p);
+          if (!parent || parent.deleted) {
+            (missing ??= []).push(id);
+          }
+        }
+      }
+    }
+    if (missing && missing.length > 0) {
+      if (isLevelEnabled("verbose")) {
+        log.verbose("changes-cache-miss-warm", {
+          db: state.name,
+          user: principal.name,
+          count: missing.length,
+          feed: "normal",
+        });
+      }
+      const pending = ensureDocRows(cache, state, missing);
+      if (pending) await pending;
+    }
+  }
+  const verbose = isLevelEnabled("verbose");
+  const results: ChangeLine[] = [];
+  for (let i = 0; i < upstreamResults.length; i++) {
+    const row = upstreamResults[i]!;
+    // Fail closed: only forward changes with a readable document id.
+    if (!row.id || typeof row.id !== "string") continue;
+    const allowed = canRead(state, principal, row.id);
+    if (!allowed && verbose && !state.acl.has(row.id) && !principal.admin && !state.noacl) {
+      log.verbose("missing-row-deny-after-ensure", {
+        db: state.name,
+        user: principal.name,
+        docId: row.id,
+        stillMissing: true,
+      });
+    }
+    if (allowed) results.push(row);
+  }
+  if (verbose) {
+    log.verbose("filterJsonChanges", {
+      db: state.name,
+      user: principal.name,
+      upstream: upstreamResults.length,
+      kept: results.length,
+      dropped: upstreamResults.length - results.length,
+      warmed: missing?.length ?? 0,
+    });
+  }
+  body.results = results;
+  const out = JSON.stringify(body);
+  addProfileMs("filter", performance.now() - t0);
+  return out;
+}
+
 /** Buffer a normal/longpoll JSON `_changes` body, filter `results`, re-encode. */
 function filterJsonChanges(
   upstream: ReadableStream<Uint8Array>,
@@ -308,70 +409,9 @@ function filterJsonChanges(
   return new ReadableStream<Uint8Array>({
     async start(controller) {
       try {
-        const text = await new Response(limitBytes(upstream, maxBytes)).text();
-        const t0 = performance.now();
-        let body: {
-          results?: ChangeLine[];
-          last_seq?: unknown;
-          pending?: unknown;
-          [k: string]: unknown;
-        };
-        try {
-          body = JSON.parse(text) as typeof body;
-        } catch {
-          // Non-JSON body: do not forward opaque payloads.
-          controller.error(new Error("invalid _changes JSON"));
-          return;
-        }
-        const upstreamResults = body.results ?? [];
-        const ids = upstreamResults
-          .map((row) => row.id)
-          .filter((id): id is string => typeof id === "string" && id.length > 0);
-        const missing = ids.filter((id) => needsAclWarm(state, principal, id));
-        if (missing.length > 0) {
-          if (isLevelEnabled("verbose")) {
-            log.verbose("changes-cache-miss-warm", {
-              db: state.name,
-              user: principal.name,
-              count: missing.length,
-              feed: "normal",
-            });
-          }
-          await ensureDocRows(cache, state, missing);
-        }
-        const results = upstreamResults.filter((row) => {
-          // Fail closed: only forward changes with a readable document id.
-          if (!row.id || typeof row.id !== "string") return false;
-          const allowed = canRead(state, principal, row.id);
-          if (
-            !allowed &&
-            isLevelEnabled("verbose") &&
-            !state.acl.has(row.id) &&
-            !principal.admin &&
-            !state.noacl
-          ) {
-            log.verbose("missing-row-deny-after-ensure", {
-              db: state.name,
-              user: principal.name,
-              docId: row.id,
-              stillMissing: true,
-            });
-          }
-          return allowed;
-        });
-        if (isLevelEnabled("verbose")) {
-          log.verbose("filterJsonChanges", {
-            db: state.name,
-            user: principal.name,
-            upstream: upstreamResults.length,
-            kept: results.length,
-            dropped: upstreamResults.length - results.length,
-            warmed: missing.length,
-          });
-        }
-        const out = JSON.stringify({ ...body, results });
+        const text = await readStreamTextLimited(upstream, maxBytes);
+        const out = await filterJsonChangesPayload(text, cache, state, principal);
         controller.enqueue(textEncoder.encode(out));
-        addProfileMs("filter", performance.now() - t0);
         controller.close();
       } catch (err) {
         controller.error(err);

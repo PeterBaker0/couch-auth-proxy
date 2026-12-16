@@ -20,8 +20,13 @@ import { aclRowFromDoc } from "../acl/resolve.js";
 import {
   couchError,
   fetchFromCouch,
+  fetchUpstreamText,
+  fetchUpstreamWrite,
   forwardToCouch,
   jsonResponse,
+  readContextJsonLimited,
+  readContextTextLimited,
+  toBufferedClientResponseFromCouch,
   toClientResponseFromCouch,
 } from "../proxy/forward.js";
 import { filterBulkGet, filterRows, type RowsResponse } from "../proxy/filterRows.js";
@@ -32,14 +37,9 @@ import {
   normalizeBulkResults,
   type BulkDocsBody,
 } from "../proxy/filterBulk.js";
-import { filterChangesStream } from "../proxy/filterChanges.js";
+import { filterChangesStream, filterJsonChangesPayload } from "../proxy/filterChanges.js";
 import { filterFindDocs, type FindResponse } from "../proxy/filterFind.js";
-import {
-  BodyTooLargeError,
-  readJsonLimited,
-  readResponseTextLimited,
-  readTextLimited,
-} from "../util/limitStream.js";
+import { BodyTooLargeError } from "../util/limitStream.js";
 import { createLogger, isLevelEnabled } from "../util/log.js";
 import { profileAsync, profileSync } from "../util/profile.js";
 
@@ -129,18 +129,6 @@ function retainTombstoneAfterRefresh(
     state.acl.set(id, { ...after, deleted: true });
     (state.tombstones ??= new Set()).add(id);
   }
-}
-
-/** Extract unquoted CouchDB document `_rev` from an `ETag` response header. */
-function extractEtagRev(res: Response): string | undefined {
-  let etag = res.headers.get("etag");
-  if (!etag) return undefined;
-  etag = etag.trim();
-  if (etag.startsWith("W/")) etag = etag.slice(2);
-  if (etag.length >= 2 && etag.startsWith('"') && etag.endsWith('"')) {
-    etag = etag.slice(1, -1);
-  }
-  return etag || undefined;
 }
 
 /**
@@ -570,7 +558,7 @@ export const actors: Record<string, Actor> = {
       directDocumentWrite && !(principal.admin && contentType.startsWith("multipart/"));
     if (inspectBody) {
       try {
-        bufferedBody = await readTextLimited(c.req.raw, c.get("config").server.maxBodyBytes);
+        bufferedBody = await readContextTextLimited(c, c.get("config").server.maxBodyBytes);
       } catch (err) {
         if (err instanceof BodyTooLargeError) {
           return couchError("bad_request", "Request body too large", 413);
@@ -642,7 +630,7 @@ export const actors: Record<string, Actor> = {
 
     if (bufferedBody !== undefined) {
       const config = c.get("config");
-      const upstream = await fetchFromCouch(c, config, {
+      const upstream = await fetchUpstreamWrite(c, config, {
         body: bufferedBody,
         headers: {
           "Content-Type": c.req.header("content-type") || "application/json",
@@ -652,16 +640,16 @@ export const actors: Record<string, Actor> = {
         await refreshWrittenDoc(c, state, id, deleting, {
           doc: parsedDoc,
           newEditsFalse,
-          writtenRev: extractEtagRev(upstream),
+          writtenRev: upstream.etag,
         });
       }
-      return toClientResponseFromCouch(upstream, config);
+      return upstream.toClientResponse();
     }
     if (principal.admin && directDocumentWrite && id) {
       const config = c.get("config");
-      const upstream = await fetchFromCouch(c, config);
+      const upstream = await fetchUpstreamWrite(c, config);
       if (upstream.ok) await refreshWrittenDoc(c, state, id, true);
-      return toClientResponseFromCouch(upstream, config);
+      return upstream.toClientResponse();
     }
     await next();
   },
@@ -705,9 +693,11 @@ export const actors: Record<string, Actor> = {
       return couchError("forbidden", "ACL", 403);
     }
     const config = c.get("config");
-    const upstream = await fetchFromCouch(c, config);
-    if (upstream.ok) await refreshWrittenDoc(c, state, id, true);
-    return toClientResponseFromCouch(upstream, config);
+    const upstream = await fetchUpstreamWrite(c, config);
+    if (upstream.ok) {
+      await refreshWrittenDoc(c, state, id, true, { writtenRev: upstream.etag });
+    }
+    return upstream.toClientResponse();
   },
 
   /**
@@ -850,9 +840,10 @@ export const actors: Record<string, Actor> = {
       destFlags,
     });
     const config = c.get("config");
-    const upstream = await fetchFromCouch(c, config);
-    if (upstream.ok) await refreshWrittenDoc(c, state, destId, false);
-    return toClientResponseFromCouch(upstream, config);
+    const upstream = await fetchUpstreamWrite(c, config);
+    if (upstream.ok)
+      await refreshWrittenDoc(c, state, destId, false, { writtenRev: upstream.etag });
+    return upstream.toClientResponse();
   },
 
   /** Proxy then filter `_all_docs` / view rows by read ACL. */
@@ -871,7 +862,7 @@ export const actors: Record<string, Actor> = {
     let requestBodyJson: Record<string, unknown> | undefined;
     if (c.req.method === "POST") {
       try {
-        requestBodyText = await readTextLimited(c.req.raw, maxBytes);
+        requestBodyText = await readContextTextLimited(c, maxBytes);
       } catch (err) {
         if (err instanceof BodyTooLargeError) {
           return couchError("bad_request", "Request body too large", 413);
@@ -951,29 +942,29 @@ export const actors: Record<string, Actor> = {
       }
     }
 
-    const upstream = await fetchFromCouch(c, config, {
-      ...(isHead ? { method: "GET" } : {}),
-      stripRequestHeaders: ["if-none-match", "if-modified-since"],
-      headers: {
-        Accept: "application/json",
-        ...(forwardBody !== undefined
-          ? { "Content-Type": c.req.header("content-type") || "application/json" }
-          : {}),
-      },
-      ...(query != null ? { query } : {}),
-      ...(forwardBody !== undefined ? { body: forwardBody } : {}),
-    });
-    if (!upstream.ok) return toClientResponseFromCouch(upstream, config);
-
-    let body: RowsResponse;
+    let upstream;
     try {
-      body = JSON.parse(await readResponseTextLimited(upstream, maxBytes)) as RowsResponse;
+      upstream = await fetchUpstreamText(c, config, maxBytes, {
+        ...(isHead ? { method: "GET" } : {}),
+        stripRequestHeaders: ["if-none-match", "if-modified-since"],
+        headers: {
+          Accept: "application/json",
+          ...(forwardBody !== undefined
+            ? { "Content-Type": c.req.header("content-type") || "application/json" }
+            : {}),
+        },
+        ...(query != null ? { query } : {}),
+        ...(forwardBody !== undefined ? { body: forwardBody } : {}),
+      });
     } catch (err) {
       if (err instanceof BodyTooLargeError) {
         return couchError("bad_request", "Response body too large", 413);
       }
       throw err;
     }
+    if (!upstream.ok) return upstream.toClientResponse();
+
+    const body = JSON.parse(upstream.text) as RowsResponse;
 
     // Only document-id list APIs may preserve denied keyed slots. Custom view
     // keys are arbitrary values and do not prove the caller knows row ids.
@@ -1011,8 +1002,7 @@ export const actors: Record<string, Actor> = {
       filteredRows: filtered.rows.length,
       preserveDenied,
     });
-    const response = toClientResponseFromCouch(upstream, config, {
-      body: isHead ? null : JSON.stringify(filtered),
+    const response = upstream.toClientResponse(isHead ? null : JSON.stringify(filtered), {
       stripHeaders: ["etag", "last-modified"],
     });
     response.headers.set("Cache-Control", "private, no-store");
@@ -1043,10 +1033,40 @@ export const actors: Record<string, Actor> = {
       user: principal.name,
       feed,
     });
+
+    if (feed === "normal" || feed === "longpoll") {
+      let upstream;
+      try {
+        upstream = await fetchUpstreamText(c, config, config.server.maxBodyBytes, {
+          stripRequestHeaders: ["if-none-match", "if-modified-since"],
+        });
+      } catch (err) {
+        if (err instanceof BodyTooLargeError) {
+          return couchError("bad_request", "Response body too large", 413);
+        }
+        throw err;
+      }
+      if (!upstream.ok) return upstream.toClientResponse();
+      const filteredJson = await filterJsonChangesPayload(
+        upstream.text,
+        c.get("aclCache"),
+        state,
+        principal,
+      );
+      const response = upstream.toClientResponse(filteredJson, {
+        stripHeaders: ["etag", "last-modified"],
+      });
+      response.headers.set("Cache-Control", "private, no-store");
+      if (!response.headers.has("Content-Type")) {
+        response.headers.set("Content-Type", "application/json");
+      }
+      return response;
+    }
+
     const upstream = await fetchFromCouch(c, config, {
       stripRequestHeaders: ["if-none-match", "if-modified-since"],
     });
-    if (!upstream.ok || !upstream.body) return toClientResponseFromCouch(upstream, config);
+    if (!upstream.ok || !upstream.body) return toBufferedClientResponseFromCouch(upstream, config);
 
     const filtered = filterChangesStream(
       upstream.body,
@@ -1079,7 +1099,7 @@ export const actors: Record<string, Actor> = {
 
     let body: BulkDocsBody;
     try {
-      body = await readJsonLimited<BulkDocsBody>(c.req.raw, c.get("config").server.maxBodyBytes);
+      body = await readContextJsonLimited<BulkDocsBody>(c, c.get("config").server.maxBodyBytes);
     } catch (err) {
       if (err instanceof BodyTooLargeError) {
         return couchError("bad_request", "Request body too large", 413);
@@ -1131,12 +1151,12 @@ export const actors: Record<string, Actor> = {
     }
 
     const config = c.get("config");
-    const upstream = await fetchFromCouch(c, config, {
+    const upstream = await fetchUpstreamText(c, config, config.server.maxBodyBytes, {
       body: JSON.stringify({ ...filtered.rest, docs: filtered.allowed }),
       headers: { "Content-Type": "application/json", Accept: "application/json" },
     });
-    if (!upstream.ok) return toClientResponseFromCouch(upstream, config);
-    let results = (await upstream.json()) as Array<Record<string, unknown>>;
+    if (!upstream.ok) return upstream.toClientResponse();
+    let results = JSON.parse(upstream.text || "[]") as Array<Record<string, unknown>>;
     if (!Array.isArray(results)) results = [];
     const newEditsFalse = String(body.new_edits) === "false";
     results = normalizeBulkResults(filtered.allowed, results, newEditsFalse);
@@ -1163,9 +1183,7 @@ export const actors: Record<string, Actor> = {
       });
     }
     await refreshWrittenDocs(c, state, writes, newEditsFalse);
-    return toClientResponseFromCouch(upstream, config, {
-      body: JSON.stringify(mergeBulkResults(filtered.slots, results)),
-    });
+    return upstream.toClientResponse(JSON.stringify(mergeBulkResults(filtered.slots, results)));
   },
 
   /** Proxy `_bulk_get` then replace denied results with not_found. */
@@ -1176,7 +1194,7 @@ export const actors: Record<string, Actor> = {
 
     let requestBodyText: string;
     try {
-      requestBodyText = await readTextLimited(c.req.raw, config.server.maxBodyBytes);
+      requestBodyText = await readContextTextLimited(c, config.server.maxBodyBytes);
     } catch (err) {
       if (err instanceof BodyTooLargeError) {
         return couchError("bad_request", "Request body too large", 413);
@@ -1202,25 +1220,23 @@ export const actors: Record<string, Actor> = {
       if (pending) await pending;
     }
 
-    const upstream = await fetchFromCouch(c, config, {
-      body: requestBodyText,
-      headers: {
-        Accept: "application/json",
-        "Content-Type": c.req.header("content-type") || "application/json",
-      },
-    });
-    if (!upstream.ok) return toClientResponseFromCouch(upstream, config);
-    let body: { results?: Array<{ id: string; docs: unknown[] }> };
+    let upstream;
     try {
-      body = JSON.parse(
-        await readResponseTextLimited(upstream, config.server.maxBodyBytes),
-      ) as typeof body;
+      upstream = await fetchUpstreamText(c, config, config.server.maxBodyBytes, {
+        body: requestBodyText,
+        headers: {
+          Accept: "application/json",
+          "Content-Type": c.req.header("content-type") || "application/json",
+        },
+      });
     } catch (err) {
       if (err instanceof BodyTooLargeError) {
         return couchError("bad_request", "Response body too large", 413);
       }
       throw err;
     }
+    if (!upstream.ok) return upstream.toClientResponse();
+    const body = JSON.parse(upstream.text) as { results?: Array<{ id: string; docs: unknown[] }> };
     const filtered = profileSync("filter", () => filterBulkGet(state, principal, body));
     logDecision("bulkGet", {
       decision: "filter",
@@ -1229,9 +1245,7 @@ export const actors: Record<string, Actor> = {
       requested: body.results?.length ?? 0,
       results: filtered.results?.length ?? 0,
     });
-    return toClientResponseFromCouch(upstream, config, {
-      body: JSON.stringify(filtered),
-    });
+    return upstream.toClientResponse(JSON.stringify(filtered));
   },
 
   /** Filter `_revs_diff` / `_missing_revs` keys then proxy. */
@@ -1240,8 +1254,8 @@ export const actors: Record<string, Actor> = {
     if (!state) return forwardToCouch(c, c.get("config"));
     let body: Record<string, unknown>;
     try {
-      body = await readJsonLimited<Record<string, unknown>>(
-        c.req.raw,
+      body = await readContextJsonLimited<Record<string, unknown>>(
+        c,
         c.get("config").server.maxBodyBytes,
       );
     } catch (err) {
@@ -1288,27 +1302,24 @@ export const actors: Record<string, Actor> = {
     if (principal.admin) return forwardToCouch(c, config);
 
     const isHead = c.req.method === "HEAD";
-    const upstream = await fetchFromCouch(c, config, {
-      ...(isHead ? { method: "GET" } : {}),
-      stripRequestHeaders: ["if-none-match", "if-modified-since"],
-      headers: { Accept: "application/json" },
-    });
-    if (!upstream.ok) return toClientResponseFromCouch(upstream, config);
-
-    let dbs: string[];
+    let upstream;
     try {
-      dbs = JSON.parse(
-        await readResponseTextLimited(upstream, config.server.maxBodyBytes),
-      ) as string[];
+      upstream = await fetchUpstreamText(c, config, config.server.maxBodyBytes, {
+        ...(isHead ? { method: "GET" } : {}),
+        stripRequestHeaders: ["if-none-match", "if-modified-since"],
+        headers: { Accept: "application/json" },
+      });
     } catch (err) {
       if (err instanceof BodyTooLargeError) {
         return couchError("bad_request", "Response body too large", 413);
       }
       throw err;
     }
+    if (!upstream.ok) return upstream.toClientResponse();
+
+    const dbs = JSON.parse(upstream.text) as string[];
     if (!Array.isArray(dbs)) {
-      return toClientResponseFromCouch(upstream, config, {
-        body: isHead ? null : JSON.stringify(dbs),
+      return upstream.toClientResponse(isHead ? null : JSON.stringify(dbs), {
         stripHeaders: ["etag", "last-modified"],
       });
     }
@@ -1341,8 +1352,7 @@ export const actors: Record<string, Actor> = {
       visibleDbs: visible.length,
       visible,
     });
-    const response = toClientResponseFromCouch(upstream, config, {
-      body: isHead ? null : JSON.stringify(visible),
+    const response = upstream.toClientResponse(isHead ? null : JSON.stringify(visible), {
       stripHeaders: ["etag", "last-modified"],
     });
     response.headers.set("Cache-Control", "private, no-store");
@@ -1357,7 +1367,7 @@ export const actors: Record<string, Actor> = {
 
     let requestBodyText: string;
     try {
-      requestBodyText = await readTextLimited(c.req.raw, config.server.maxBodyBytes);
+      requestBodyText = await readContextTextLimited(c, config.server.maxBodyBytes);
     } catch (err) {
       if (err instanceof BodyTooLargeError) {
         return couchError("bad_request", "Request body too large", 413);
@@ -1386,25 +1396,23 @@ export const actors: Record<string, Actor> = {
       // Preserve malformed input so Couch returns its native JSON error.
     }
 
-    const upstream = await fetchFromCouch(c, config, {
-      body: forwardBody,
-      headers: {
-        Accept: "application/json",
-        "Content-Type": c.req.header("content-type") || "application/json",
-      },
-    });
-    if (!upstream.ok) return toClientResponseFromCouch(upstream, config);
-    let body: FindResponse;
+    let upstream;
     try {
-      body = JSON.parse(
-        await readResponseTextLimited(upstream, config.server.maxBodyBytes),
-      ) as FindResponse;
+      upstream = await fetchUpstreamText(c, config, config.server.maxBodyBytes, {
+        body: forwardBody,
+        headers: {
+          Accept: "application/json",
+          "Content-Type": c.req.header("content-type") || "application/json",
+        },
+      });
     } catch (err) {
       if (err instanceof BodyTooLargeError) {
         return couchError("bad_request", "Response body too large", 413);
       }
       throw err;
     }
+    if (!upstream.ok) return upstream.toClientResponse();
+    const body = JSON.parse(upstream.text) as FindResponse;
     const principal = c.get("principal");
     // Warm cold ACL rows before sync canRead — same race as `_changes`.
     if (!principal.admin) {
@@ -1427,7 +1435,7 @@ export const actors: Record<string, Actor> = {
     if (injectedId) {
       filtered.docs = filtered.docs.map(({ _id: _injectedId, ...doc }) => doc);
     }
-    return toClientResponseFromCouch(upstream, config, { body: JSON.stringify(filtered) });
+    return upstream.toClientResponse(JSON.stringify(filtered));
   },
 
   /** Mango index management — admin only. */

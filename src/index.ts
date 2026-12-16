@@ -54,6 +54,10 @@ async function boot() {
       });
     },
   );
+  if ("keepAliveTimeout" in server && typeof server.keepAliveTimeout === "number") {
+    server.keepAliveTimeout = 65_000;
+    server.headersTimeout = 66_000;
+  }
 
   let shuttingDown = false;
   const shutdown = (signal: string) => {
