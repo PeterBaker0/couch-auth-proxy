@@ -16,6 +16,7 @@ import { isDbAllowedByPolicy } from "../acl/envAccessPolicy.js";
 import { isDatabaseName, isDocumentId } from "../acl/names.js";
 import { dbAccessLevel, methodAllowed } from "../acl/restrict.js";
 import { canDelete, canRead, ensureDocRow, ensureDocRows, flagsForDoc } from "../acl/lookup.js";
+import { pickAclFields, type AclFieldNames } from "../acl/fields.js";
 import { aclRowFromDoc } from "../acl/resolve.js";
 import {
   couchError,
@@ -143,6 +144,7 @@ function tryOptimisticWriteAcl(
   doc: Record<string, unknown> | undefined,
   deleting: boolean,
   newEditsFalse: boolean,
+  fields: AclFieldNames,
 ): boolean {
   if (!state.generatedAclMap || newEditsFalse) return false;
   if (deleting) {
@@ -156,15 +158,14 @@ function tryOptimisticWriteAcl(
   const rev = typeof doc._rev === "string" ? doc._rev : undefined;
   state.acl.set(
     id,
-    aclRowFromDoc({
-      _id: id,
-      ...(rev ? { _rev: rev } : {}),
-      ...(Object.hasOwn(doc, "acl:creator") ? { "acl:creator": doc["acl:creator"] } : {}),
-      ...(Object.hasOwn(doc, "acl:rwd") ? { "acl:rwd": doc["acl:rwd"] } : {}),
-      ...(Object.hasOwn(doc, "acl:rw") ? { "acl:rw": doc["acl:rw"] } : {}),
-      ...(Object.hasOwn(doc, "acl:r") ? { "acl:r": doc["acl:r"] } : {}),
-      ...(Object.hasOwn(doc, "acl:inherit") ? { "acl:inherit": doc["acl:inherit"] } : {}),
-    }),
+    aclRowFromDoc(
+      {
+        ...pickAclFields(doc, fields),
+        _id: id,
+        ...(rev ? { _rev: rev } : {}),
+      },
+      fields,
+    ),
   );
   state.tombstones?.delete(id);
   return true;
@@ -185,7 +186,16 @@ async function refreshWrittenDoc(
     newEditsFalse?: boolean;
   },
 ): Promise<void> {
-  if (tryOptimisticWriteAcl(state, id, options?.doc, deleting, options?.newEditsFalse === true)) {
+  if (
+    tryOptimisticWriteAcl(
+      state,
+      id,
+      options?.doc,
+      deleting,
+      options?.newEditsFalse === true,
+      c.get("config").couch.aclFields,
+    )
+  ) {
     return;
   }
   const retained = state.acl.get(id);
@@ -208,13 +218,16 @@ async function refreshWrittenDocs(
 ): Promise<void> {
   if (writes.length === 0) return;
 
+  const aclFields = c.get("config").couch.aclFields;
   const needRefresh: Array<{
     id: string;
     deleting: boolean;
     retained: ReturnType<DbAclState["acl"]["get"]>;
   }> = [];
   for (const write of writes) {
-    if (tryOptimisticWriteAcl(state, write.id, write.doc, write.deleting, newEditsFalse)) {
+    if (
+      tryOptimisticWriteAcl(state, write.id, write.doc, write.deleting, newEditsFalse, aclFields)
+    ) {
       continue;
     }
     needRefresh.push({

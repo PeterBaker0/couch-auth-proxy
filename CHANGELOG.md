@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-16
+
+### Added
+
+- Configurable document ACL field names via environment variables, defaulting to
+  the `acl:*` set:
+  - `ACL_FIELD_ID_CREATOR` (default `acl:creator`)
+  - `ACL_FIELD_ID_RWD` (default `acl:rwd`)
+  - `ACL_FIELD_ID_RW` (default `acl:rw`)
+  - `ACL_FIELD_ID_R` (default `acl:r`)
+  - `ACL_FIELD_ID_INHERIT` (default `acl:inherit`)
+- Startup config validation rejecting empty/whitespace-padded names, control or
+  line-separator characters, CouchDB `_`-prefixed names, reserved `_design/acl` /
+  prototype keys, oversized names, and duplicates across the five fields.
+- Parameterized `_design/acl` map (`buildAclMapSource`), VDU
+  (`buildValidateDocUpdateSource` with field-aware error messages), self-hiding
+  reader key, `aclRowFromDoc`, optimistic write cache updates, live/tombstone
+  recovery, and automatic generated `_design/acl` migration when field names
+  change (preserving `dbacl`, `restrict`, custom views, custom maps, and custom
+  VDUs).
+
 ## [2.0.0] - 2026-12-16
 
 ### Changed (BREAKING)

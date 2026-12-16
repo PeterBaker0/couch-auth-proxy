@@ -15,8 +15,14 @@ services:
       TRUST_PROXY_HOPS: "1"
       # Provision `_design/acl` out-of-band (or via preload with ACL_AUTO_INSTALL=true).
       ACL_AUTO_INSTALL: "false"
-      # Opt-in: reject non-admin creates that omit `acl:creator` (baked into Couch VDU).
+      # Opt-in: reject non-admin creates that omit the creator field (baked into Couch VDU).
       # ACL_REQUIRE_CREATOR: "true"
+      # Optional: override document ACL field names (defaults: acl:creator, acl:rwd, acl:rw, acl:r, acl:inherit).
+      # ACL_FIELD_ID_CREATOR: acl:creator
+      # ACL_FIELD_ID_RWD: acl:rwd
+      # ACL_FIELD_ID_RW: acl:rw
+      # ACL_FIELD_ID_R: acl:r
+      # ACL_FIELD_ID_INHERIT: acl:inherit
       # Set explicitly in deploy env, e.g.:
       # CORS_ORIGINS: https://app.example.com
       # COUCH_ADMIN_PASSWORD: <from secret>

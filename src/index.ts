@@ -26,6 +26,7 @@ async function boot() {
     preloadDbInclude: config.couch.preloadDbInclude,
     aclAutoInstall: config.couch.aclAutoInstall,
     aclRequireCreator: config.couch.aclRequireCreator,
+    aclFields: config.couch.aclFields,
     resolveViaCouchSession: config.auth.resolveViaCouchSession,
     profile: config.server.profile,
   });

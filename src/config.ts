@@ -7,6 +7,7 @@
  * Notable knobs:
  * - `ACL_AUTO_INSTALL` — whether missing `_design/acl` is installed on app DBs
  * - `ACL_REQUIRE_CREATOR` — bake require-creator into installed `_design/acl` VDU
+ * - `ACL_FIELD_ID_*` — override document ACL field names (`CREATOR`, `RWD`, `RW`, `R`, `INHERIT`)
  * - `ACL_DB_INCLUDE` / `ACL_DB_EXCLUDE` — opt-in database allow/deny lists
  * - `ACL_ROUTE_INCLUDE` / `ACL_ROUTE_EXCLUDE` — opt-in API surface allow/deny lists
  * - `COUCH_PRELOAD_DBS` / `COUCH_PRELOAD_DB_INCLUDE` — warm ACL caches at boot
@@ -15,6 +16,7 @@
  */
 import { z } from "zod";
 import { assertDbPatterns, assertRoutePatterns } from "./acl/envAccessPolicy.js";
+import { assertAclFieldNames, DEFAULT_ACL_FIELDS } from "./acl/fields.js";
 
 /** Accept boolean or common truthy env strings (`1`, `true`, `yes`, `on`). */
 const boolFromEnv = z
@@ -76,11 +78,25 @@ const ConfigSchema = z
       aclAutoInstall: boolFromEnv.default(true),
       /**
        * When true, installed/migrated `_design/acl` `validate_doc_update`
-       * rejects non-admin creates that omit a non-empty `acl:creator`
+       * rejects non-admin creates that omit a non-empty creator field
        * (`_design/*` exempt). Default false preserves open-create
        * semantics. Flipping the flag bumps the ddoc version so ensure rewrites.
        */
       aclRequireCreator: boolFromEnv.default(false),
+      /**
+       * Configurable document property names for per-document ACL grants and
+       * parent inheritance (`ACL_FIELD_ID_CREATOR`, `ACL_FIELD_ID_RWD`,
+       * `ACL_FIELD_ID_RW`, `ACL_FIELD_ID_R`, `ACL_FIELD_ID_INHERIT`).
+       */
+      aclFields: z
+        .object({
+          creator: z.string().default(DEFAULT_ACL_FIELDS.creator),
+          rwd: z.string().default(DEFAULT_ACL_FIELDS.rwd),
+          rw: z.string().default(DEFAULT_ACL_FIELDS.rw),
+          r: z.string().default(DEFAULT_ACL_FIELDS.r),
+          inherit: z.string().default(DEFAULT_ACL_FIELDS.inherit),
+        })
+        .default(DEFAULT_ACL_FIELDS),
     }),
     auth: z.object({
       /**
@@ -140,6 +156,15 @@ const ConfigSchema = z
         code: z.ZodIssueCode.custom,
         path: ["auth", "jwt", "hmacSecret"],
         message: "JWT_HMAC_SECRET is required when JWT_LOCAL_VERIFY is enabled",
+      });
+    }
+    try {
+      assertAclFieldNames(config.couch.aclFields);
+    } catch (err) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["couch", "aclFields"],
+        message: err instanceof Error ? err.message : String(err),
       });
     }
     try {
@@ -237,6 +262,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       preloadDbInclude: splitCsv(env.COUCH_PRELOAD_DB_INCLUDE),
       aclAutoInstall: env.ACL_AUTO_INSTALL ?? true,
       aclRequireCreator: env.ACL_REQUIRE_CREATOR ?? false,
+      aclFields: {
+        creator: env.ACL_FIELD_ID_CREATOR ?? DEFAULT_ACL_FIELDS.creator,
+        rwd: env.ACL_FIELD_ID_RWD ?? DEFAULT_ACL_FIELDS.rwd,
+        rw: env.ACL_FIELD_ID_RW ?? DEFAULT_ACL_FIELDS.rw,
+        r: env.ACL_FIELD_ID_R ?? DEFAULT_ACL_FIELDS.r,
+        inherit: env.ACL_FIELD_ID_INHERIT ?? DEFAULT_ACL_FIELDS.inherit,
+      },
     },
     auth: {
       resolveViaCouchSession: env.AUTH_RESOLVE_VIA_COUCH_SESSION ?? true,

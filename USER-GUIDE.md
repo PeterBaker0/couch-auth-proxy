@@ -151,6 +151,18 @@ These are ordinary flat JSON fields—not a separate doc type. The `_design/acl`
 | `acl:r`       | `string[]` | **read** only.                                                                                                                                                              |
 | `acl:inherit` | `string`   | Parent doc id whose ACL is **unioned** (most permissive wins). One level of inheritance is used.                                                                            |
 
+#### Customizing ACL field names (`ACL_FIELD_ID_*`)
+
+All five document ACL field names can be overridden via environment variables (defaults shown):
+
+- `ACL_FIELD_ID_CREATOR` (`acl:creator`)
+- `ACL_FIELD_ID_RWD` (`acl:rwd`)
+- `ACL_FIELD_ID_RW` (`acl:rw`)
+- `ACL_FIELD_ID_R` (`acl:r`)
+- `ACL_FIELD_ID_INHERIT` (`acl:inherit`)
+
+All authentication, grant resolution, VDU checks, and VDU error messages work identically using the configured names (and default `acl:*` keys are ignored once overridden). Names must be non-empty, distinct, not start with `_`, and not collide with reserved `_design/acl` / prototype keys. When changed, generated `_design/acl` documents are updated automatically on ensure while preserving `dbacl`, `restrict`, and custom views.
+
 **Defaults when none of `acl:creator` / `acl:rwd` / `acl:rw` / `acl:r` are present:** open **r/w/d** to `r-*` (any authenticated member).
 
 **Important:** `"acl:r": []` (or `"acl:rw": []` / `"acl:rwd": []`) _is_ an explicit grant source. That means **no one** gets access via the `r-*` fallback—useful for hiding design docs. Omitting `acl:r` is not the same as `"acl:r": []`.

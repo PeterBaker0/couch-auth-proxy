@@ -1,9 +1,12 @@
 /**
- * Default `_design/acl` body for couch-auth-proxy.
+ * Generated `_design/acl` body for couch-auth-proxy.
  *
  * Uploaded (or migrated) into application databases. Contains:
  * - `views.acl` map — emits compact ACL rows keyed by doc id
- * - `validate_doc_update` — enforces `acl:creator` / `acl:rwd` / `acl:rw` / `acl:r` / `acl:inherit` rules
+ * - `validate_doc_update` — enforces creator / rwd / rw / r / inherit rules
+ *
+ * Document field names default to `acl:creator` / `acl:rwd` / `acl:rw` /
+ * `acl:r` / `acl:inherit` and can be overridden via `ACL_FIELD_ID_*`.
  *
  * IMPORTANT (CouchDB 3.x):
  * - `options.local_seq` still exists, but `_local_seq` is shard-local.
@@ -13,6 +16,7 @@
  *
  * Map / VDU sources are kept as strings so they upload to CouchDB unchanged.
  */
+import { DEFAULT_ACL_FIELDS, type AclFieldNames } from "./fields.js";
 
 /** Ddoc version when `ACL_REQUIRE_CREATOR` is off (v2 namespaced `acl:*` schema). */
 export const ACL_DDOC_VERSION_DEFAULT = "3.0.0";
@@ -23,15 +27,40 @@ export const ACL_DDOC_VERSION_DEFAULT = "3.0.0";
 export const ACL_DDOC_VERSION_REQUIRE_CREATOR = "3.1.0";
 
 export type BuildAclDesignDocOptions = {
-  /** When true, VDU rejects non-admin creates that omit `acl:creator`. */
+  /** When true, VDU rejects non-admin creates that omit the configured creator field. */
   requireCreator?: boolean;
   /** Override generated `version` (tests / migrations). */
   version?: string;
+  /** Override document ACL field names (defaults to `DEFAULT_ACL_FIELDS`). */
+  fields?: AclFieldNames;
+};
+
+/** Shape of a generated `_design/acl` document (including dynamic self-hiding reader field). */
+export type AclDesignDoc = {
+  _id: string;
+  language: string;
+  options: {
+    local_seq: boolean;
+    include_design: boolean;
+    partitioned: boolean;
+  };
+  type: "ddoc";
+  version: string;
+  stamp: number;
+  aclFields: AclFieldNames;
+  views: {
+    acl: {
+      map: string;
+    };
+  };
+  validate_doc_update: string;
+  [field: string]: unknown;
 };
 
 /** Build a fresh `_design/acl` document (no `_rev`; caller supplies on update). */
-export function buildAclDesignDoc(options: BuildAclDesignDocOptions = {}) {
+export function buildAclDesignDoc(options: BuildAclDesignDocOptions = {}): AclDesignDoc {
   const requireCreator = options.requireCreator === true;
+  const fields = options.fields ?? DEFAULT_ACL_FIELDS;
   const version =
     options.version ??
     (requireCreator ? ACL_DDOC_VERSION_REQUIRE_CREATOR : ACL_DDOC_VERSION_DEFAULT);
@@ -47,33 +76,42 @@ export function buildAclDesignDoc(options: BuildAclDesignDocOptions = {}) {
     type: "ddoc",
     version,
     stamp: Date.now(),
-    "acl:r": [] as string[],
+    aclFields: { ...fields },
+    [fields.r]: [] as string[],
     views: {
       acl: {
-        map: ACL_MAP_SOURCE,
+        map: buildAclMapSource(fields),
       },
     },
-    validate_doc_update: buildValidateDocUpdateSource(requireCreator),
+    validate_doc_update: buildValidateDocUpdateSource(requireCreator, fields),
   };
 }
 
 /**
- * Couch map function source: emit `{ s, p, _r, _w, _d }` per document.
+ * Build Couch map function source: emit `{ s, p, _r, _w, _d }` per document.
  * Stamp `s` is `doc._rev`. Must stay in sync with `aclRowFromDoc` semantics.
+ * All field names are serialized with `JSON.stringify` for safe JS literals.
  */
-export const ACL_MAP_SOURCE = `function (doc) {
+export function buildAclMapSource(fields: AclFieldNames = DEFAULT_ACL_FIELDS): string {
+  const fCreator = JSON.stringify(fields.creator);
+  const fRwd = JSON.stringify(fields.rwd);
+  const fRw = JSON.stringify(fields.rw);
+  const fR = JSON.stringify(fields.r);
+  const fInherit = JSON.stringify(fields.inherit);
+
+  return `function (doc) {
   var r = { s: doc._rev || "", p: "", _r: {}, _w: {}, _d: {} };
   var tmp = "", i;
-  var cr = doc["acl:creator"], rwd = doc["acl:rwd"], rw = doc["acl:rw"], rd = doc["acl:r"];
+  var cr = doc[${fCreator}], rwd = doc[${fRwd}], rw = doc[${fRw}], rd = doc[${fR}];
   var S = "string", O = "object", F = "function";
   var rr = /^r-/, ru = /^u-/;
   var has = function (o, k) {
     return Object.prototype.hasOwnProperty.call(o, k);
   };
-  var hasCr = has(doc, "acl:creator");
-  var hasRwd = has(doc, "acl:rwd");
-  var hasRw = has(doc, "acl:rw");
-  var hasR = has(doc, "acl:r");
+  var hasCr = has(doc, ${fCreator});
+  var hasRwd = has(doc, ${fRwd});
+  var hasRw = has(doc, ${fRw});
+  var hasR = has(doc, ${fR});
   var ctr = (hasCr ? 1 : 0) + (hasRwd ? 1 : 0) + (hasRw ? 1 : 0) + (hasR ? 1 : 0);
 
   if (hasCr && typeof cr == S && cr) {
@@ -118,26 +156,44 @@ export const ACL_MAP_SOURCE = `function (doc) {
     else r._r[tmp] = r._w[tmp] = r._d[tmp] = 1;
   }
 
-  if (typeof doc["acl:inherit"] == S) r.p = doc["acl:inherit"];
+  if (typeof doc[${fInherit}] == S) r.p = doc[${fInherit}];
   emit(doc._id, r);
 }`;
+}
 
-/** Marker string present only in require-creator VDU bodies (migration sniff). */
-export const REQUIRE_CREATOR_FORBIDDEN = "Document must have an acl:creator.";
+/** Default Couch map function source (for `DEFAULT_ACL_FIELDS`). */
+export const ACL_MAP_SOURCE = buildAclMapSource(DEFAULT_ACL_FIELDS);
+
+/** Require-creator VDU forbidden message for the given configured field names. */
+export function requireCreatorForbiddenMessage(fields: AclFieldNames = DEFAULT_ACL_FIELDS): string {
+  return `Document must have an ${fields.creator}.`;
+}
+
+/** Default marker string present in require-creator VDU bodies (`DEFAULT_ACL_FIELDS`). */
+export const REQUIRE_CREATOR_FORBIDDEN = requireCreatorForbiddenMessage(DEFAULT_ACL_FIELDS);
 
 /**
  * Build Couch `validate_doc_update` source.
  *
  * When `requireCreator` is true, non-admin creates of non-`_design` docs must
- * include a non-empty `acl:creator`. Existing creator-less docs remain readable as
- * `r-*` via the map; this flag only blocks new unstamped creates.
+ * include a non-empty creator field. Existing creator-less docs remain readable
+ * as `r-*` via the map; this flag only blocks new unstamped creates.
  */
-export function buildValidateDocUpdateSource(requireCreator = false): string {
+export function buildValidateDocUpdateSource(
+  requireCreator = false,
+  fields: AclFieldNames = DEFAULT_ACL_FIELDS,
+): string {
+  const fCreator = JSON.stringify(fields.creator);
+  const fRwd = JSON.stringify(fields.rwd);
+  const fRw = JSON.stringify(fields.rw);
+  const fR = JSON.stringify(fields.r);
+  const fInherit = JSON.stringify(fields.inherit);
+
   const requireCreatorCheck = requireCreator
     ? `
       if (!/^_design/.test(nd._id || "")) {
-        if (typeof nd["acl:creator"] != S || !nd["acl:creator"])
-          throw { forbidden: "${REQUIRE_CREATOR_FORBIDDEN}" };
+        if (typeof nd[${fCreator}] != S || !nd[${fCreator}])
+          throw { forbidden: ${JSON.stringify(requireCreatorForbiddenMessage(fields))} };
       }
 `
     : "";
@@ -183,43 +239,43 @@ export function buildValidateDocUpdateSource(requireCreator = false): string {
 
   if (!adm) {
     if (!nd._deleted) {
-      if (has(nd, "acl:creator") && (typeof nd["acl:creator"] != S || !nd["acl:creator"]))
-        throw { forbidden: "acl:creator must be a non-empty string." };
-      if (has(nd, "acl:rwd") && !validList(nd["acl:rwd"]))
-        throw { forbidden: "acl:rwd must be an array of non-empty strings." };
-      if (has(nd, "acl:rw") && !validList(nd["acl:rw"]))
-        throw { forbidden: "acl:rw must be an array of non-empty strings." };
-      if (has(nd, "acl:r") && !validList(nd["acl:r"]))
-        throw { forbidden: "acl:r must be an array of non-empty strings." };
-      if (has(nd, "acl:inherit") && typeof nd["acl:inherit"] != S)
-        throw { forbidden: "acl:inherit must be a string." };
+      if (has(nd, ${fCreator}) && (typeof nd[${fCreator}] != S || !nd[${fCreator}]))
+        throw { forbidden: ${JSON.stringify(`${fields.creator} must be a non-empty string.`)} };
+      if (has(nd, ${fRwd}) && !validList(nd[${fRwd}]))
+        throw { forbidden: ${JSON.stringify(`${fields.rwd} must be an array of non-empty strings.`)} };
+      if (has(nd, ${fRw}) && !validList(nd[${fRw}]))
+        throw { forbidden: ${JSON.stringify(`${fields.rw} must be an array of non-empty strings.`)} };
+      if (has(nd, ${fR}) && !validList(nd[${fR}]))
+        throw { forbidden: ${JSON.stringify(`${fields.r} must be an array of non-empty strings.`)} };
+      if (has(nd, ${fInherit}) && typeof nd[${fInherit}] != S)
+        throw { forbidden: ${JSON.stringify(`${fields.inherit} must be a string.`)} };
     }
 
     if (!od) {
-${requireCreatorCheck}      if (has(nd, "acl:creator") && (typeof u != S || !u || (nd["acl:creator"] !== u && nd["acl:creator"] !== uu)))
+${requireCreatorCheck}      if (has(nd, ${fCreator}) && (typeof u != S || !u || (nd[${fCreator}] !== u && nd[${fCreator}] !== uu)))
         throw { forbidden: "Can't create doc on behalf of other user." };
     } else {
-      var odc = od["acl:creator"];
-      var ndc = nd["acl:creator"];
+      var odc = od[${fCreator}];
+      var ndc = nd[${fCreator}];
       var notCreator = typeof odc != S || !odc || (odc !== u && odc !== uu);
-      var canEditReaders = !notCreator || matchesList(od["acl:rwd"]) || matchesList(od["acl:rw"]);
-      var odRwdSig = listSig(od, "acl:rwd");
-      var odRwSig = listSig(od, "acl:rw");
-      var odRSig = listSig(od, "acl:r");
-      var odInherit = typeof od["acl:inherit"] == S ? od["acl:inherit"] : "";
-      var ndInherit = typeof nd["acl:inherit"] == S ? nd["acl:inherit"] : "";
+      var canEditReaders = !notCreator || matchesList(od[${fRwd}]) || matchesList(od[${fRw}]);
+      var odRwdSig = listSig(od, ${fRwd});
+      var odRwSig = listSig(od, ${fRw});
+      var odRSig = listSig(od, ${fR});
+      var odInherit = typeof od[${fInherit}] == S ? od[${fInherit}] : "";
+      var ndInherit = typeof nd[${fInherit}] == S ? nd[${fInherit}] : "";
 
       if (!nd._deleted) {
-        if (has(od, "acl:creator") != has(nd, "acl:creator") || odc !== ndc)
-          throw { forbidden: "acl:creator can not be changed." };
-        if (notCreator && odRwdSig != listSig(nd, "acl:rwd"))
-          throw { forbidden: "acl:rwd can not be changed." };
-        if (notCreator && odRwSig != listSig(nd, "acl:rw"))
-          throw { forbidden: "acl:rw can not be changed." };
-        if (!canEditReaders && odRSig != listSig(nd, "acl:r"))
-          throw { forbidden: "acl:r can not be changed." };
+        if (has(od, ${fCreator}) != has(nd, ${fCreator}) || odc !== ndc)
+          throw { forbidden: ${JSON.stringify(`${fields.creator} can not be changed.`)} };
+        if (notCreator && odRwdSig != listSig(nd, ${fRwd}))
+          throw { forbidden: ${JSON.stringify(`${fields.rwd} can not be changed.`)} };
+        if (notCreator && odRwSig != listSig(nd, ${fRw}))
+          throw { forbidden: ${JSON.stringify(`${fields.rw} can not be changed.`)} };
+        if (!canEditReaders && odRSig != listSig(nd, ${fR}))
+          throw { forbidden: ${JSON.stringify(`${fields.r} can not be changed.`)} };
         if (notCreator && odInherit != ndInherit)
-          throw { forbidden: "acl:inherit can not be changed." };
+          throw { forbidden: ${JSON.stringify(`${fields.inherit} can not be changed.`)} };
       }
     }
   }
@@ -227,7 +283,7 @@ ${requireCreatorCheck}      if (has(nd, "acl:creator") && (typeof u != S || !u |
 }
 
 /**
- * Default VDU source (`ACL_REQUIRE_CREATOR` off). Kept as a constant so unit
- * tests can assert the default create semantics are unchanged.
+ * Default VDU source (`ACL_REQUIRE_CREATOR` off, `DEFAULT_ACL_FIELDS`).
+ * Kept as a constant so unit tests can assert the default create semantics are unchanged.
  */
-export const VALIDATE_DOC_UPDATE_SOURCE = buildValidateDocUpdateSource(false);
+export const VALIDATE_DOC_UPDATE_SOURCE = buildValidateDocUpdateSource(false, DEFAULT_ACL_FIELDS);

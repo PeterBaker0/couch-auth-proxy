@@ -15,7 +15,19 @@
  */
 import type { AppConfig } from "../config.js";
 import type { AclRow, DbAclOverlay, RestrictMap } from "./types.js";
-import { ACL_MAP_SOURCE, REQUIRE_CREATOR_FORBIDDEN, buildAclDesignDoc } from "./ddoc.js";
+import {
+  ACL_MAP_SOURCE,
+  buildAclDesignDoc,
+  buildAclMapSource,
+  buildValidateDocUpdateSource,
+} from "./ddoc.js";
+import {
+  DEFAULT_ACL_FIELDS,
+  aclFieldsEqual,
+  parseDdocAclFields,
+  pickAclFields,
+  type AclFieldNames,
+} from "./fields.js";
 import { aclRowFromDoc } from "./resolve.js";
 import { AdminClient } from "../couch/adminClient.js";
 import { ChangesFollower, fetchAclRow, fetchAclRows, fetchUpdateSeq } from "./changesFollower.js";
@@ -85,6 +97,8 @@ export type DbAccessPolicy = {
 export class AclCache {
   private readonly dbs = new Map<string, DbAclState>();
   private readonly admin: AdminClient;
+  private readonly aclFields: AclFieldNames;
+  private readonly expectedMapSource: string;
   /** Coalesce concurrent `ensureDb` calls for the same name. */
   private readonly inflight = new Map<string, Promise<DbAclState>>();
   /** Coalesce concurrent single-doc refreshes (`db\\0docId`). */
@@ -98,6 +112,8 @@ export class AclCache {
 
   constructor(private readonly config: AppConfig) {
     this.admin = new AdminClient(config);
+    this.aclFields = config.couch.aclFields;
+    this.expectedMapSource = buildAclMapSource(this.aclFields);
   }
 
   /** Admin client used by readiness probes and tests. */
@@ -562,7 +578,10 @@ export class AclCache {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(
-          buildAclDesignDoc({ requireCreator: this.config.couch.aclRequireCreator }),
+          buildAclDesignDoc({
+            requireCreator: this.config.couch.aclRequireCreator,
+            fields: this.aclFields,
+          }),
         ),
       });
       if (!put.ok) {
@@ -572,6 +591,7 @@ export class AclCache {
       log.info("installed _design/acl", {
         db,
         requireCreator: this.config.couch.aclRequireCreator,
+        aclFields: this.aclFields,
       });
       return { kind: "present" };
     }
@@ -583,10 +603,10 @@ export class AclCache {
 
   /**
    * Upgrade generated ACL ddocs while preserving bucket policy/custom views.
-   * Pre-v3 generated ddocs (`1.*` / `2.*`) upgrade to the v3 namespaced `acl:*`
-   * map + VDU (preserving `dbacl`, `restrict`, and custom views). Flipping
-   * `ACL_REQUIRE_CREATOR` rewrites generated VDUs (`3.0.0` ↔ `3.1.0`) so
-   * creates match the process config.
+   * Pre-v3 generated ddocs (`1.*` / `2.*`) upgrade to the v3 map + VDU
+   * (preserving `dbacl`, `restrict`, and custom views). Flipping
+   * `ACL_REQUIRE_CREATOR` (`3.0.0` ↔ `3.1.0`) or changing `ACL_FIELD_ID_*`
+   * syncs generated map/VDU bodies so creates and indexing match process config.
    */
   private async maybeMigrateStamp(db: string, getRes: Response): Promise<void> {
     const ddoc = (await getRes.json()) as {
@@ -595,7 +615,7 @@ export class AclCache {
       version?: string;
       type?: string;
       acl?: unknown;
-      "acl:r"?: unknown;
+      aclFields?: unknown;
       options?: Record<string, unknown>;
       views?: Record<string, unknown> & { acl?: { map?: string } };
       validate_doc_update?: string;
@@ -603,25 +623,41 @@ export class AclCache {
     };
     const mapSrc = ddoc.views?.acl?.map ?? "";
     const version = typeof ddoc.version === "string" ? ddoc.version : "";
-    const generatedShape =
-      ddoc.type === "ddoc" &&
-      version.length > 0 &&
-      (Array.isArray(ddoc["acl:r"]) || Array.isArray(ddoc.acl));
+    const storedFields = parseDdocAclFields(ddoc.aclFields);
+    const prevFields = storedFields ?? DEFAULT_ACL_FIELDS;
+    const prevRField =
+      storedFields && Array.isArray(ddoc[storedFields.r])
+        ? storedFields.r
+        : Array.isArray(ddoc[this.aclFields.r])
+          ? this.aclFields.r
+          : Array.isArray(ddoc[DEFAULT_ACL_FIELDS.r])
+            ? DEFAULT_ACL_FIELDS.r
+            : Array.isArray(ddoc.acl)
+              ? "acl"
+              : undefined;
+    const generatedShape = ddoc.type === "ddoc" && version.length > 0 && prevRField !== undefined;
     const isPreV3Generated = generatedShape && /^(?:1\.|2\.)/.test(version);
     const validateSrc = ddoc.validate_doc_update ?? "";
+    const expectedMap = this.expectedMapSource;
+    const expectedVdu = buildValidateDocUpdateSource(
+      this.config.couch.aclRequireCreator,
+      this.aclFields,
+    );
     const usesLocalSeq = /_local_seq/.test(mapSrc) && !/doc\._rev/.test(mapSrc);
     const hasLegacyDeleteRule = /You can't delete doc\./.test(validateSrc);
     const looksLikeGeneratedAclMap =
-      (/doc\["acl:creator"\]/.test(mapSrc) &&
-        /doc\["acl:rwd"\]/.test(mapSrc) &&
-        /doc\["acl:rw"\]/.test(mapSrc) &&
-        /doc\["acl:r"\]/.test(mapSrc)) ||
+      mapSrc === expectedMap ||
+      mapSrc === buildAclMapSource(prevFields) ||
+      mapSrc === ACL_MAP_SOURCE ||
       (/var r = \{ s: doc\._rev/.test(mapSrc) && /var rr = \/\^r-\/, ru = \/\^u-\//.test(mapSrc)) ||
       usesLocalSeq;
     const looksLikeGeneratedVdu =
-      (/acl:creator can not be changed\./.test(validateSrc) &&
-        /Can't create doc on behalf of other user\./.test(validateSrc)) ||
-      (/Creator can not be changed\./.test(validateSrc) &&
+      validateSrc === expectedVdu ||
+      validateSrc === buildValidateDocUpdateSource(false, prevFields) ||
+      validateSrc === buildValidateDocUpdateSource(true, prevFields) ||
+      validateSrc === buildValidateDocUpdateSource(false, DEFAULT_ACL_FIELDS) ||
+      validateSrc === buildValidateDocUpdateSource(true, DEFAULT_ACL_FIELDS) ||
+      (/can not be changed\./.test(validateSrc) &&
         /Can't create doc on behalf of other user\./.test(validateSrc)) ||
       hasLegacyDeleteRule ||
       /Readers list can not be changed\./.test(validateSrc);
@@ -634,62 +670,78 @@ export class AclCache {
       !needsVduOnlyV3Upgrade &&
       version.startsWith("2.1.") &&
       ddoc.options?.partitioned !== false;
-    const hasRequireCreatorRule = validateSrc.includes(REQUIRE_CREATOR_FORBIDDEN);
-    const needsRequireCreatorRewrite =
+    const needsGeneratedMapSync =
       generatedShape &&
       !isPreV3Generated &&
-      looksLikeGeneratedVdu &&
-      this.config.couch.aclRequireCreator !== hasRequireCreatorRule;
+      looksLikeGeneratedAclMap &&
+      (mapSrc !== expectedMap ||
+        prevRField !== this.aclFields.r ||
+        !aclFieldsEqual(prevFields, this.aclFields));
+    const needsGeneratedVduSync =
+      generatedShape && !isPreV3Generated && looksLikeGeneratedVdu && validateSrc !== expectedVdu;
 
     if (
       !needsFullV3Upgrade &&
       !needsVduOnlyV3Upgrade &&
       !needsGlobalViewOption &&
-      !needsRequireCreatorRewrite
+      !needsGeneratedMapSync &&
+      !needsGeneratedVduSync
     ) {
       return;
     }
 
     const generated = buildAclDesignDoc({
       requireCreator: this.config.couch.aclRequireCreator,
+      fields: this.aclFields,
     });
-    const { acl: legacyDdocAcl, ...restDdoc } = ddoc;
-    const upgradedReaders = Object.hasOwn(ddoc, "acl:r")
-      ? ddoc["acl:r"]
-      : Array.isArray(legacyDdocAcl)
-        ? legacyDdocAcl
-        : generated["acl:r"];
+    const upgradedReaders =
+      prevRField !== undefined && Array.isArray(ddoc[prevRField])
+        ? ddoc[prevRField]
+        : generated[this.aclFields.r];
+    const cleanedDdoc: Record<string, unknown> = { ...ddoc };
+    if (prevRField !== undefined && prevRField !== this.aclFields.r) {
+      delete cleanedDdoc[prevRField];
+    }
+    if (isPreV3Generated && this.aclFields.r !== "acl") {
+      delete cleanedDdoc.acl;
+    }
 
-    const next = needsFullV3Upgrade
-      ? {
-          ...restDdoc,
-          _id: ddoc._id ?? generated._id,
-          _rev: ddoc._rev,
-          language: generated.language,
-          options: { ...ddoc.options, ...generated.options },
-          type: generated.type,
-          version: generated.version,
-          stamp: generated.stamp,
-          "acl:r": upgradedReaders,
-          views: { ...ddoc.views, acl: generated.views.acl },
-          validate_doc_update: generated.validate_doc_update,
-        }
-      : needsVduOnlyV3Upgrade || needsRequireCreatorRewrite
+    const next =
+      needsFullV3Upgrade || needsGeneratedMapSync
         ? {
-            ...ddoc,
+            ...cleanedDdoc,
             _id: ddoc._id ?? generated._id,
             _rev: ddoc._rev,
+            language: generated.language,
             options: { ...ddoc.options, ...generated.options },
             type: generated.type,
             version: generated.version,
             stamp: generated.stamp,
-            validate_doc_update: generated.validate_doc_update,
+            aclFields: generated.aclFields,
+            [this.aclFields.r]: upgradedReaders,
+            views: { ...ddoc.views, acl: generated.views.acl },
+            validate_doc_update:
+              needsFullV3Upgrade || looksLikeGeneratedVdu
+                ? generated.validate_doc_update
+                : ddoc.validate_doc_update,
           }
-        : {
-            ...ddoc,
-            options: { ...ddoc.options, partitioned: false },
-            stamp: generated.stamp,
-          };
+        : needsVduOnlyV3Upgrade || needsGeneratedVduSync
+          ? {
+              ...ddoc,
+              _id: ddoc._id ?? generated._id,
+              _rev: ddoc._rev,
+              options: { ...ddoc.options, ...generated.options },
+              type: generated.type,
+              version: generated.version,
+              stamp: generated.stamp,
+              aclFields: generated.aclFields,
+              validate_doc_update: generated.validate_doc_update,
+            }
+          : {
+              ...ddoc,
+              options: { ...ddoc.options, partitioned: false },
+              stamp: generated.stamp,
+            };
     const put = await this.admin.fetch(`/${encodeURIComponent(db)}/_design/acl`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -777,7 +829,7 @@ export class AclCache {
     if (shouldScanTombstones) {
       tombstones = new Set();
       await this.loadCurrentTombstones(db, loaded, tombstones, {
-        recoverWithGeneratedMap: mapSource === ACL_MAP_SOURCE,
+        recoverWithGeneratedMap: mapSource === this.expectedMapSource,
         knownAcl: mapChanged ? undefined : state.acl,
         knownTombstones: mapChanged ? undefined : state.tombstones,
       });
@@ -797,7 +849,7 @@ export class AclCache {
     state.tombstones = tombstones;
     state.tombstonesLoaded = true;
     state.aclMapSource = mapSource;
-    state.generatedAclMap = mapSource === ACL_MAP_SOURCE;
+    state.generatedAclMap = mapSource === this.expectedMapSource;
     state.dbacl = nextDbacl;
     state.restrict = nextRestrict;
     state.compiledRestrict = nextCompiledRestrict;
@@ -1137,16 +1189,7 @@ export class AclCache {
     id: string,
     rev?: string,
   ): Promise<AclRow | undefined> {
-    const res = await this.admin.json<{
-      _id?: string;
-      _rev?: string;
-      _deleted?: boolean;
-      "acl:creator"?: unknown;
-      "acl:rwd"?: unknown;
-      "acl:rw"?: unknown;
-      "acl:r"?: unknown;
-      "acl:inherit"?: unknown;
-    }>(
+    const res = await this.admin.json<Record<string, unknown>>(
       `/${encodeURIComponent(db)}/${encodeURIComponent(id)}`,
       rev ? { query: { rev } } : undefined,
     );
@@ -1154,17 +1197,16 @@ export class AclCache {
       if (res.status === 404) return undefined;
       throw new Error(`Live revision unavailable: ${res.status}`);
     }
-    if (!res.body._id || res.body._deleted) return undefined;
     const doc = res.body;
-    return aclRowFromDoc({
-      _id: doc._id!,
-      _rev: doc._rev ?? rev,
-      ...(Object.hasOwn(doc, "acl:creator") ? { "acl:creator": doc["acl:creator"] } : {}),
-      ...(Object.hasOwn(doc, "acl:rwd") ? { "acl:rwd": doc["acl:rwd"] } : {}),
-      ...(Object.hasOwn(doc, "acl:rw") ? { "acl:rw": doc["acl:rw"] } : {}),
-      ...(Object.hasOwn(doc, "acl:r") ? { "acl:r": doc["acl:r"] } : {}),
-      ...(Object.hasOwn(doc, "acl:inherit") ? { "acl:inherit": doc["acl:inherit"] } : {}),
-    });
+    if (typeof doc._id !== "string" || !doc._id || doc._deleted) return undefined;
+    return aclRowFromDoc(
+      {
+        ...pickAclFields(doc, this.aclFields),
+        _id: doc._id,
+        _rev: typeof doc._rev === "string" ? doc._rev : rev,
+      },
+      this.aclFields,
+    );
   }
 
   /** Mark a DB unusable until `ensureDb` completes a fresh full reload. */
@@ -1200,31 +1242,26 @@ export class AclCache {
     const ids = metaRes.body._revisions?.ids;
     if (typeof start !== "number" || !ids || ids.length < 2) return undefined;
     const prevRev = `${start - 1}-${ids[1]}`;
-    const prevRes = await this.admin.json<{
-      _id?: string;
-      "acl:creator"?: unknown;
-      "acl:rwd"?: unknown;
-      "acl:rw"?: unknown;
-      "acl:r"?: unknown;
-      "acl:inherit"?: unknown;
-    }>(`/${encodeURIComponent(db)}/${encodeURIComponent(id)}`, {
-      query: { rev: prevRev },
-    });
+    const prevRes = await this.admin.json<Record<string, unknown>>(
+      `/${encodeURIComponent(db)}/${encodeURIComponent(id)}`,
+      {
+        query: { rev: prevRev },
+      },
+    );
     if (!prevRes.ok) {
       if (prevRes.status === 404) return undefined;
       throw new Error(`Pre-delete revision unavailable: ${prevRes.status}`);
     }
-    if (!prevRes.body._id) return undefined;
     const doc = prevRes.body;
-    return aclRowFromDoc({
-      _id: doc._id!,
-      _rev: prevRev,
-      ...(Object.hasOwn(doc, "acl:creator") ? { "acl:creator": doc["acl:creator"] } : {}),
-      ...(Object.hasOwn(doc, "acl:rwd") ? { "acl:rwd": doc["acl:rwd"] } : {}),
-      ...(Object.hasOwn(doc, "acl:rw") ? { "acl:rw": doc["acl:rw"] } : {}),
-      ...(Object.hasOwn(doc, "acl:r") ? { "acl:r": doc["acl:r"] } : {}),
-      ...(Object.hasOwn(doc, "acl:inherit") ? { "acl:inherit": doc["acl:inherit"] } : {}),
-    });
+    if (typeof doc._id !== "string" || !doc._id) return undefined;
+    return aclRowFromDoc(
+      {
+        ...pickAclFields(doc, this.aclFields),
+        _id: doc._id,
+        _rev: prevRev,
+      },
+      this.aclFields,
+    );
   }
 }
 

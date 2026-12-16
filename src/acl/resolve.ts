@@ -14,6 +14,7 @@
  */
 import type { Principal } from "../auth/types.js";
 import { createLogger, isLevelEnabled, matchingTokens } from "../util/log.js";
+import { DEFAULT_ACL_FIELDS, type AclFieldNames } from "./fields.js";
 import { unwindTokens } from "./restrict.js";
 import type { AclFlags, AclRow, DbAclOverlay } from "./types.js";
 
@@ -180,48 +181,50 @@ function applyDbacl(acl: AclFlags, dbacl: DbAclOverlay, tokens: string[]): void 
 }
 
 /**
- * Build an `AclRow` from document fields (same rules as the default map in `_design/acl`).
+ * Build an `AclRow` from document fields (same rules as the generated map in `_design/acl`).
  *
- * Grant sources (`acl:creator`, `acl:rwd`, `acl:rw`, `acl:r`):
- * - `acl:creator` → r/w/d
- * - `acl:rwd` → r/w/d
- * - `acl:rw` → read + write (not delete)
- * - `acl:r` → read only
+ * Grant sources (configured via `fields`, defaulting to `acl:creator`, `acl:rwd`, `acl:rw`, `acl:r`):
+ * - `fields.creator` → r/w/d
+ * - `fields.rwd` → r/w/d
+ * - `fields.rw` → read + write (not delete)
+ * - `fields.r` → read only
  * - none of the above → `r-*` open (design docs: read-only `r-*`)
  */
-export function aclRowFromDoc(doc: {
-  _id: string;
-  _rev?: string;
-  "acl:creator"?: unknown;
-  "acl:rwd"?: unknown;
-  "acl:rw"?: unknown;
-  "acl:r"?: unknown;
-  "acl:inherit"?: unknown;
-  _local_seq?: string | number;
-}): AclRow {
+export function aclRowFromDoc(
+  doc: {
+    _id: string;
+    _rev?: string;
+    _local_seq?: string | number;
+    [key: string]: unknown;
+  },
+  fields: AclFieldNames = DEFAULT_ACL_FIELDS,
+): AclRow {
+  const inheritVal = doc[fields.inherit];
   const row: AclRow = {
     s: doc._rev ?? doc._local_seq ?? 0,
-    p: typeof doc["acl:inherit"] === "string" ? doc["acl:inherit"] : "",
+    p: typeof inheritVal === "string" ? inheritVal : "",
     _r: {},
     _w: {},
     _d: {},
   };
 
-  const hasCreator = Object.hasOwn(doc, "acl:creator");
-  const hasRwd = Object.hasOwn(doc, "acl:rwd");
-  const hasRw = Object.hasOwn(doc, "acl:rw");
-  const hasR = Object.hasOwn(doc, "acl:r");
+  const hasCreator = Object.hasOwn(doc, fields.creator);
+  const hasRwd = Object.hasOwn(doc, fields.rwd);
+  const hasRw = Object.hasOwn(doc, fields.rw);
+  const hasR = Object.hasOwn(doc, fields.r);
   const grantSourceCount = Number(hasCreator) + Number(hasRwd) + Number(hasRw) + Number(hasR);
   const asUser = (v: string) => (v.startsWith("u-") ? v : `u-${v}`);
   const asUserOrRole = (v: string) => (v.startsWith("u-") || v.startsWith("r-") ? v : `u-${v}`);
 
-  if (hasCreator && typeof doc["acl:creator"] === "string" && doc["acl:creator"]) {
-    const userToken = asUser(doc["acl:creator"]);
+  const creatorVal = doc[fields.creator];
+  if (hasCreator && typeof creatorVal === "string" && creatorVal) {
+    const userToken = asUser(creatorVal);
     row._r[userToken] = row._w[userToken] = row._d[userToken] = 1;
   }
 
-  if (hasRwd && Array.isArray(doc["acl:rwd"])) {
-    for (const raw of doc["acl:rwd"]) {
+  const rwdVal = doc[fields.rwd];
+  if (hasRwd && Array.isArray(rwdVal)) {
+    for (const raw of rwdVal) {
       if (typeof raw !== "string" || !raw) continue;
       const token = asUserOrRole(raw);
       row._r[token] = 1;
@@ -230,8 +233,9 @@ export function aclRowFromDoc(doc: {
     }
   }
 
-  if (hasRw && Array.isArray(doc["acl:rw"])) {
-    for (const raw of doc["acl:rw"]) {
+  const rwVal = doc[fields.rw];
+  if (hasRw && Array.isArray(rwVal)) {
+    for (const raw of rwVal) {
       if (typeof raw !== "string" || !raw) continue;
       const token = asUserOrRole(raw);
       row._r[token] = 1;
@@ -239,8 +243,9 @@ export function aclRowFromDoc(doc: {
     }
   }
 
-  if (hasR && Array.isArray(doc["acl:r"])) {
-    for (const raw of doc["acl:r"]) {
+  const rVal = doc[fields.r];
+  if (hasR && Array.isArray(rVal)) {
+    for (const raw of rVal) {
       if (typeof raw !== "string" || !raw) continue;
       const token = asUserOrRole(raw);
       row._r[token] = 1;
