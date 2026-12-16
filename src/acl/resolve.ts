@@ -20,10 +20,10 @@ import type { AclFlags, AclRow, DbAclOverlay } from "./types.js";
 const log = createLogger("acl-resolve");
 
 /** Precompiled `dbacl` token sets, cached by overlay object identity. */
-type CompiledDbacl = { _r: Set<string>; _w: Set<string>; _d: Set<string> };
+export type CompiledDbacl = { _r: Set<string>; _w: Set<string>; _d: Set<string> };
 const compiledDbaclCache = new WeakMap<DbAclOverlay, CompiledDbacl>();
 
-function compiledDbacl(dbacl: DbAclOverlay): CompiledDbacl {
+export function compiledDbacl(dbacl: DbAclOverlay): CompiledDbacl {
   let compiled = compiledDbaclCache.get(dbacl);
   if (!compiled) {
     compiled = {

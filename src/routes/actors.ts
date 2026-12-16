@@ -11,7 +11,7 @@
  */
 import type { Context, Next } from "hono";
 import type { AppEnv } from "../middleware/context.js";
-import { AclUnavailableError, DbMissingError, type DbAclState } from "../acl/cache.js";
+import { AclCache, AclUnavailableError, DbMissingError, type DbAclState } from "../acl/cache.js";
 import { isDbAllowedByPolicy } from "../acl/envAccessPolicy.js";
 import { isDatabaseName, isDocumentId } from "../acl/names.js";
 import { dbAccessLevel, methodAllowed } from "../acl/restrict.js";
@@ -41,7 +41,7 @@ import { filterChangesStream, filterJsonChangesPayload } from "../proxy/filterCh
 import { filterFindDocs, type FindResponse } from "../proxy/filterFind.js";
 import { BodyTooLargeError } from "../util/limitStream.js";
 import { createLogger, isLevelEnabled } from "../util/log.js";
-import { profileAsync, profileSync } from "../util/profile.js";
+import { isProfilingActive, profileAsync, profileSync } from "../util/profile.js";
 
 type AppContext = Context<AppEnv>;
 const DESIGN_API_ATTACHMENT =
@@ -404,22 +404,31 @@ export const actors: Record<string, Actor> = {
       return couchError("not_found", "Database does not exist.", 404);
     }
 
-    let state;
-    try {
-      state = await profileAsync("acl", () => c.get("aclCache").requireReady(db));
-    } catch (err) {
-      if (err instanceof DbMissingError) {
-        // Let Couch return its native missing-db error.
-        logDecision("db", { decision: "pipe", reason: "db-missing", db }, "debug");
-        return forwardToCouch(c, c.get("config"));
-      }
-      if (err instanceof AclUnavailableError) {
-        log.warn("db ACL unavailable", { db, err: String(err) });
+    let state: DbAclState;
+    const aclCache = c.get("aclCache");
+    const syncState =
+      !isProfilingActive() && aclCache.requireReady === AclCache.prototype.requireReady
+        ? aclCache.getReadySync(db)
+        : undefined;
+    if (syncState) {
+      state = syncState;
+    } else {
+      try {
+        state = await profileAsync("acl", () => aclCache.requireReady(db));
+      } catch (err) {
+        if (err instanceof DbMissingError) {
+          // Let Couch return its native missing-db error.
+          logDecision("db", { decision: "pipe", reason: "db-missing", db }, "debug");
+          return forwardToCouch(c, c.get("config"));
+        }
+        if (err instanceof AclUnavailableError) {
+          log.warn("db ACL unavailable", { db, err: String(err) });
+          return couchError("service_unavailable", "ACL cache unavailable", 503);
+        }
+        // Fail closed on unexpected errors — never open the DB.
+        log.error("db ACL unexpected error", { db, err: String(err) });
         return couchError("service_unavailable", "ACL cache unavailable", 503);
       }
-      // Fail closed on unexpected errors — never open the DB.
-      log.error("db ACL unexpected error", { db, err: String(err) });
-      return couchError("service_unavailable", "ACL cache unavailable", 503);
     }
 
     const principal = c.get("principal");
@@ -1285,11 +1294,10 @@ export const actors: Record<string, Actor> = {
       allowedKeys: Object.keys(filtered).length,
     });
     const config = c.get("config");
-    const upstream = await fetchFromCouch(c, config, {
+    return forwardToCouch(c, config, {
       body: JSON.stringify(filtered),
       headers: { "Content-Type": "application/json", Accept: "application/json" },
     });
-    return toClientResponseFromCouch(upstream, config);
   },
 
   /**

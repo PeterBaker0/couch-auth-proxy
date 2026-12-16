@@ -13,7 +13,7 @@
 import type { Principal } from "../auth/types.js";
 import { createLogger, isLevelEnabled } from "../util/log.js";
 import type { AclCache, DbAclState } from "./cache.js";
-import { resolveDocAcl } from "./resolve.js";
+import { compiledDbacl, resolveDocAcl } from "./resolve.js";
 import type { AclFlags } from "./types.js";
 
 const log = createLogger("acl-lookup");
@@ -91,9 +91,35 @@ export function flagsForDoc(state: DbAclState, principal: Principal, docId: stri
   });
 }
 
-/** True if the principal may read `docId`. */
+/** True if the principal may read `docId` (zero-allocation fast path when non-verbose). */
 export function canRead(state: DbAclState, principal: Principal, docId: string): boolean {
-  return flagsForDoc(state, principal, docId)._r;
+  if (isLevelEnabled("verbose")) {
+    return flagsForDoc(state, principal, docId)._r;
+  }
+  if (principal.admin || state.noacl) return true;
+  const row = state.acl.get(docId);
+  if (!row) return false;
+  const tokens = principal.aclTokens;
+  const rowR = row._r;
+  for (let i = 0; i < tokens.length; i++) {
+    if (rowR[tokens[i]!]) return true;
+  }
+  if (row.p) {
+    const parentRow = state.acl.get(row.p);
+    if (parentRow && !parentRow.deleted) {
+      const parentR = parentRow._r;
+      for (let i = 0; i < tokens.length; i++) {
+        if (parentR[tokens[i]!]) return true;
+      }
+    }
+  }
+  if (state.dbacl) {
+    const readers = compiledDbacl(state.dbacl)._r;
+    for (let i = 0; i < tokens.length; i++) {
+      if (readers.has(tokens[i]!)) return true;
+    }
+  }
+  return false;
 }
 
 /** True if the principal may write/update `docId` (or create if unknown). */

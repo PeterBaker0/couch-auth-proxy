@@ -49,6 +49,19 @@ export type Logger = {
 };
 
 let minLevel: LogLevel = resolveInitialLevel();
+let minLevelOrder: number = LEVEL_ORDER[minLevel];
+
+let lastIsoMs = -1;
+let lastIsoStr = "";
+
+function cachedIsoNow(): string {
+  const now = Date.now();
+  if (now !== lastIsoMs) {
+    lastIsoMs = now;
+    lastIsoStr = new Date(now).toISOString();
+  }
+  return lastIsoStr;
+}
 
 /** Parse a level string (env / CLI); returns undefined when unrecognized. */
 export function parseLogLevel(raw: string | undefined | null): LogLevel | undefined {
@@ -68,6 +81,7 @@ export function getLogLevel(): LogLevel {
 export function setLogLevel(level?: LogLevel | string | null): LogLevel {
   if (level == null || level === "") {
     minLevel = resolveInitialLevel();
+    minLevelOrder = LEVEL_ORDER[minLevel];
     return minLevel;
   }
   const parsed = typeof level === "string" ? parseLogLevel(level) : level;
@@ -75,12 +89,13 @@ export function setLogLevel(level?: LogLevel | string | null): LogLevel {
     throw new Error(`Invalid log level: ${String(level)}`);
   }
   minLevel = parsed;
+  minLevelOrder = LEVEL_ORDER[parsed];
   return minLevel;
 }
 
 /** True when messages at `level` would be emitted under the current threshold. */
 export function isLevelEnabled(level: LogLevel): boolean {
-  return LEVEL_ORDER[level] >= LEVEL_ORDER[minLevel];
+  return LEVEL_ORDER[level] >= minLevelOrder;
 }
 
 function resolveInitialLevel(): LogLevel {
@@ -89,25 +104,7 @@ function resolveInitialLevel(): LogLevel {
   return process.env.NODE_ENV === "production" ? "info" : "debug";
 }
 
-function emit(
-  level: LogLevel,
-  component: string,
-  msg: string,
-  fields?: Record<string, unknown>,
-  bound?: Record<string, unknown>,
-) {
-  if (!isLevelEnabled(level)) return;
-  const line = {
-    ts: new Date().toISOString(),
-    level,
-    component,
-    msg,
-    ...sanitize(bound),
-    ...sanitize(fields),
-  };
-  const out = level === "error" ? console.error : level === "warn" ? console.warn : console.log;
-  out(JSON.stringify(line));
-}
+const SECRET_HINT_RE = /authorization|cookie|password|secret|authsession|token/i;
 
 /**
  * True when a field name looks like a credential secret.
@@ -117,6 +114,7 @@ function emit(
  * Credential-bearing names (`authorization`, `jwtToken`, `password`, …) stay redacted.
  */
 function isSecretField(key: string): boolean {
+  if (!SECRET_HINT_RE.test(key)) return false;
   const lowerKey = key.toLowerCase();
   if (
     lowerKey.includes("authorization") ||
@@ -140,23 +138,43 @@ function isSecretField(key: string): boolean {
   return true;
 }
 
-/** Strip secrets from structured log fields. */
-function sanitize(fields?: Record<string, unknown>): Record<string, unknown> | undefined {
-  if (!fields) return undefined;
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(fields)) {
-    out[key] = isSecretField(key) ? "[redacted]" : value;
+function copySanitized(target: Record<string, unknown>, source: Record<string, unknown>): void {
+  for (const key in source) {
+    if (!Object.hasOwn(source, key)) continue;
+    target[key] = isSecretField(key) ? "[redacted]" : source[key];
   }
-  return out;
+}
+
+function emit(
+  level: LogLevel,
+  levelOrder: number,
+  component: string,
+  msg: string,
+  fields?: Record<string, unknown>,
+  bound?: Record<string, unknown>,
+) {
+  if (levelOrder < minLevelOrder) return;
+  const line: Record<string, unknown> = {
+    ts: cachedIsoNow(),
+    level,
+    component,
+    msg,
+  };
+  if (bound) copySanitized(line, bound);
+  if (fields) copySanitized(line, fields);
+  const serialized = JSON.stringify(line);
+  if (levelOrder >= 40) console.error(serialized);
+  else if (levelOrder >= 30) console.warn(serialized);
+  else console.log(serialized);
 }
 
 function buildLogger(component: string, bound?: Record<string, unknown>): Logger {
   return {
-    verbose: (msg, fields) => emit("verbose", component, msg, fields, bound),
-    debug: (msg, fields) => emit("debug", component, msg, fields, bound),
-    info: (msg, fields) => emit("info", component, msg, fields, bound),
-    warn: (msg, fields) => emit("warn", component, msg, fields, bound),
-    error: (msg, fields) => emit("error", component, msg, fields, bound),
+    verbose: (msg, fields) => emit("verbose", 5, component, msg, fields, bound),
+    debug: (msg, fields) => emit("debug", 10, component, msg, fields, bound),
+    info: (msg, fields) => emit("info", 20, component, msg, fields, bound),
+    warn: (msg, fields) => emit("warn", 30, component, msg, fields, bound),
+    error: (msg, fields) => emit("error", 40, component, msg, fields, bound),
     child: (fields) => buildLogger(component, { ...bound, ...fields }),
   };
 }
@@ -166,9 +184,13 @@ export function createLogger(component: string): Logger {
   return buildLogger(component);
 }
 
+const REQUEST_ID_PREFIX = Math.random().toString(36).slice(2, 8);
+let requestIdSeq = 0;
+
 /** Generate a short opaque request id when the client did not send one. */
 export function requestId(): string {
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  requestIdSeq += 1;
+  return `${REQUEST_ID_PREFIX}-${requestIdSeq.toString(36)}`;
 }
 
 /**

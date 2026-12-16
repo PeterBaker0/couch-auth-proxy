@@ -7,7 +7,7 @@
  * harness (including process memory + resource sizes); per-request phase ms
  * are also attached to structured access logs.
  *
- * Disabled by default — zero ALS / timer cost on the hot path when off.
+ * Disabled by default — zero ALS / timer / Promise cost on the hot path when off.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ProcessMemorySnapshot, ResourceStats } from "./memory.js";
@@ -63,6 +63,13 @@ type PhaseAccum = {
 };
 
 const als = new AsyncLocalStorage<RequestProfile>();
+/** Number of in-flight `runWithProfile` scopes; 0 skips ALS & wrapper Promises. */
+let activeProfileCount = 0;
+
+/** True when at least one request is currently running inside `runWithProfile`. */
+export function isProfilingActive(): boolean {
+  return activeProfileCount > 0;
+}
 
 function emptyPhases(): Record<ProfilePhase, number> {
   return { auth: 0, acl: 0, aclMiss: 0, upstream: 0, filter: 0 };
@@ -104,30 +111,62 @@ function leavePhase(profile: RequestProfile, phase: ProfilePhase): void {
 
 /** Current request profile, if profiling is active for this async chain. */
 export function currentProfile(): RequestProfile | undefined {
+  if (activeProfileCount === 0) return undefined;
   return als.getStore();
 }
 
 /** Run `fn` with a fresh request profile bound to the async context. */
 export function runWithProfile<T>(profile: RequestProfile, fn: () => T): T {
-  return als.run(profile, fn);
+  activeProfileCount += 1;
+  try {
+    const result = als.run(profile, fn);
+    const maybePromise = result as unknown as PromiseLike<unknown> | null | undefined;
+    if (
+      maybePromise !== null &&
+      maybePromise !== undefined &&
+      (typeof maybePromise === "object" || typeof maybePromise === "function") &&
+      typeof maybePromise.then === "function"
+    ) {
+      let released = false;
+      const release = () => {
+        if (!released) {
+          released = true;
+          activeProfileCount -= 1;
+        }
+      };
+      return maybePromise.then(
+        (v) => {
+          release();
+          return v;
+        },
+        (err) => {
+          release();
+          throw err;
+        },
+      ) as unknown as T;
+    }
+    activeProfileCount -= 1;
+    return result;
+  } catch (err) {
+    activeProfileCount -= 1;
+    throw err;
+  }
 }
 
 /** Add wall-ms to a phase on the current request profile (no-op if inactive). */
 export function addProfileMs(phase: ProfilePhase, ms: number): void {
+  if (activeProfileCount === 0 || !(ms > 0)) return;
   const profile = als.getStore();
-  if (!profile || !(ms > 0)) return;
+  if (!profile) return;
   profile.phases[phase] += ms;
   profile.counts[phase] += 1;
 }
 
-/**
- * Time an async function against a profile phase.
- * Nested/concurrent spans of the same phase coalesce to outer wall time so
- * `ensureDocRows` fan-out does not over-count `aclMiss`.
- */
-export async function profileAsync<T>(phase: ProfilePhase, fn: () => Promise<T>): Promise<T> {
-  const profile = als.getStore();
-  if (!profile) return fn();
+async function profileAsyncMeasured<T>(
+  profile: RequestProfile,
+  phase: ProfilePhase,
+  fn: () => Promise<T>,
+): Promise<T> {
   enterPhase(profile, phase);
   try {
     return await fn();
@@ -136,8 +175,21 @@ export async function profileAsync<T>(phase: ProfilePhase, fn: () => Promise<T>)
   }
 }
 
+/**
+ * Time an async function against a profile phase.
+ * Nested/concurrent spans of the same phase coalesce to outer wall time so
+ * `ensureDocRows` fan-out does not over-count `aclMiss`.
+ */
+export function profileAsync<T>(phase: ProfilePhase, fn: () => Promise<T>): Promise<T> {
+  if (activeProfileCount === 0) return fn();
+  const profile = als.getStore();
+  if (!profile) return fn();
+  return profileAsyncMeasured(profile, phase, fn);
+}
+
 /** Time a sync function against a profile phase (nest-safe). */
 export function profileSync<T>(phase: ProfilePhase, fn: () => T): T {
+  if (activeProfileCount === 0) return fn();
   const profile = als.getStore();
   if (!profile) return fn();
   enterPhase(profile, phase);

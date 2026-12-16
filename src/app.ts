@@ -16,7 +16,6 @@ import { withPrincipal, withServices, type AppEnv } from "./middleware/context.j
 import { corsMiddleware } from "./middleware/cors.js";
 import { rateLimit } from "./middleware/rateLimit.js";
 import { requestLog } from "./middleware/requestLog.js";
-import { bodyLimit } from "./middleware/bodyLimit.js";
 import { registerRoutes } from "./routes/register.js";
 import { jsonResponse } from "./proxy/forward.js";
 import { createLogger } from "./util/log.js";
@@ -71,9 +70,7 @@ export function createApp(services: AppServices): Hono<AppEnv> {
   if (services.config.rateLimit.enabled) {
     app.use("*", rateLimit());
   }
-  app.use("*", bodyLimit());
-
-  app.use("*", corsMiddleware(services.config.cors));
+  app.use("*", corsMiddleware(services.config.cors, services.config.server.maxBodyBytes));
 
   app.use("*", withPrincipal());
 

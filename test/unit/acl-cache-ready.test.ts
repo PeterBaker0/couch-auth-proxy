@@ -1005,4 +1005,80 @@ describe("AclCache bulk load", () => {
     expect(state.acl.has("_design/acl")).toBe(false);
     expect(state.tombstones?.has("deleted-private")).toBe(true);
   });
+
+  it("skips follower refresh when generated ACL map already caches the exact immutable rev", async () => {
+    const row = {
+      s: "2-same",
+      p: "",
+      _r: { "u-alice": 1 as const },
+      _w: { "u-alice": 1 as const },
+      _d: { "u-alice": 1 as const },
+    };
+    const state: DbAclState = {
+      name: "exactrev",
+      acl: new Map([["doc-1", row]]),
+      generatedAclMap: true,
+      noacl: false,
+      ready: true,
+      followerUp: true,
+    };
+    const cache = cacheWithState(state);
+    const jsonSpy = vi.fn(async () => ({
+      ok: true as const,
+      status: 200,
+      body: {
+        rows: [
+          {
+            id: "doc-2",
+            value: { rev: "1-new" },
+            doc: { _id: "doc-2", _rev: "1-new", "acl:creator": "bob" },
+          },
+        ],
+      },
+    }));
+    cache.adminClient.json = jsonSpy as unknown as typeof cache.adminClient.json;
+
+    await (
+      cache as unknown as {
+        applyChanges: (
+          db: string,
+          target: DbAclState,
+          changes: Array<{ seq: string; id: string; deleted?: boolean; rev?: string }>,
+        ) => Promise<void>;
+      }
+    ).applyChanges("exactrev", state, [
+      { seq: "1-a", id: "doc-1", rev: "2-same" },
+      { seq: "2-b", id: "doc-2", rev: "1-new" },
+    ]);
+
+    expect(jsonSpy).toHaveBeenCalledTimes(1);
+    const [path, init] = jsonSpy.mock.calls[0] as unknown as [string, { body?: string }];
+    expect(path).toBe("/exactrev/_all_docs");
+    expect(JSON.parse(init?.body ?? "{}")).toEqual({ keys: ["doc-2"] });
+    expect(state.acl.get("doc-2")?._r).toEqual({ "u-bob": 1 });
+  });
+
+  it("getReadySync returns ready state only when healthy and follower is up", () => {
+    const state: DbAclState = {
+      name: "syncdb",
+      acl: new Map(),
+      generatedAclMap: true,
+      noacl: false,
+      ready: true,
+      followerUp: true,
+    };
+    const cache = cacheWithState(state);
+    expect(cache.getReadySync("syncdb")).toBe(state);
+
+    state.followerUp = false;
+    expect(cache.getReadySync("syncdb")).toBeUndefined();
+
+    state.followerUp = true;
+    state.reloading = true;
+    expect(cache.getReadySync("syncdb")).toBeUndefined();
+
+    state.reloading = false;
+    state.error = "boom";
+    expect(cache.getReadySync("syncdb")).toBeUndefined();
+  });
 });

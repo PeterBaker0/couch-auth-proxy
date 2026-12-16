@@ -5,6 +5,7 @@
  */
 import { createMiddleware } from "hono/factory";
 import type { AppConfig } from "../config.js";
+import { couchError } from "../proxy/forward.js";
 import type { AppEnv } from "./context.js";
 
 const ALLOW_METHODS = "GET,POST,PUT,DELETE,OPTIONS,HEAD,COPY";
@@ -32,11 +33,21 @@ const EXPOSE_HEADERS = [
 ].join(",");
 const MAX_AGE = "86400";
 
-export function corsMiddleware(corsConfig: AppConfig["cors"]) {
+export function corsMiddleware(corsConfig: AppConfig["cors"], maxBodyBytes?: number) {
   const allowedOrigins = corsConfig.origins.length > 0 ? new Set(corsConfig.origins) : null;
   const allowCredentials = corsConfig.allowCredentials;
 
   return createMiddleware<AppEnv>(async (c, next) => {
+    if (maxBodyBytes !== undefined) {
+      const contentLength = c.req.header("content-length");
+      if (contentLength) {
+        const length = Number(contentLength);
+        if (Number.isFinite(length) && length > maxBodyBytes) {
+          return couchError("bad_request", "Request body too large", 413);
+        }
+      }
+    }
+
     const reqOrigin = allowedOrigins ? c.req.header("origin") : undefined;
     const matchedOrigin =
       reqOrigin && allowedOrigins && allowedOrigins.has(reqOrigin) ? reqOrigin : "";

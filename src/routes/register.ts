@@ -13,7 +13,7 @@
  * Unmapped paths are default-denied for non-admins (403 for `/_*`, else 404).
  * Admins may pipe anything unmapped.
  */
-import type { Hono } from "hono";
+import type { Context, Hono, Next } from "hono";
 import type { AppEnv } from "../middleware/context.js";
 import { compileRouteGate, type CompiledAccessPolicy } from "../acl/envAccessPolicy.js";
 import { ROUTES, type ActorName, type HttpMethod } from "./restmap.js";
@@ -22,14 +22,20 @@ import { couchError, forwardToCouch } from "../proxy/forward.js";
 import { createLogger, isLevelEnabled } from "../util/log.js";
 
 const log = createLogger("routes");
+const RESOLVED_VOID = Promise.resolve();
+const noopNext: Next = () => RESOLVED_VOID;
+
+type RouteHandler = (c: Context<AppEnv>) => Promise<Response> | Response;
 
 /**
  * Register all restmap routes plus the default-deny catch-all.
  */
 export function registerRoutes(app: Hono<AppEnv>, accessPolicy?: CompiledAccessPolicy): void {
+  const routePolicyEnabled = accessPolicy?.route.enabled === true;
+
   for (const route of ROUTES) {
     const chain = route.actors.map((name) => resolveActor(name));
-    const gate = accessPolicy ? compileRouteGate(accessPolicy, route) : null;
+    const gate = routePolicyEnabled && accessPolicy ? compileRouteGate(accessPolicy, route) : null;
     const gated: Actor[] = gate
       ? [
           async (c, next) => {
@@ -89,52 +95,70 @@ function resolveActor(name: ActorName): Actor {
 }
 
 /**
- * Compose actors into a single handler.
- * Each actor's `next` advances the index; falling through without `next` also advances.
+ * Compose actors into a single Hono route handler.
+ * Specialized for 1-, 2-, and 3-actor chains (99%+ of routes) to avoid
+ * per-request `next` closure and loop allocations.
  */
-function compose(chain: Actor[]): Actor {
-  return async (c, _next) => {
-    let index = 0;
-    const next = async (): Promise<void> => {
-      index += 1;
+function compose(chain: Actor[]): RouteHandler {
+  if (chain.length === 1) {
+    const a0 = chain[0]!;
+    return async (c) => {
+      const r0 = await a0(c, noopNext);
+      return r0 instanceof Response ? r0 : forwardToCouch(c, c.get("config"));
     };
-    while (index < chain.length) {
-      const actor = chain[index]!;
-      const current = index;
-      const result = await actor(c, next);
+  }
+  if (chain.length === 2) {
+    const a0 = chain[0]!;
+    const a1 = chain[1]!;
+    return async (c) => {
+      const r0 = await a0(c, noopNext);
+      if (r0 instanceof Response) return r0;
+      const r1 = await a1(c, noopNext);
+      return r1 instanceof Response ? r1 : forwardToCouch(c, c.get("config"));
+    };
+  }
+  if (chain.length === 3) {
+    const a0 = chain[0]!;
+    const a1 = chain[1]!;
+    const a2 = chain[2]!;
+    return async (c) => {
+      const r0 = await a0(c, noopNext);
+      if (r0 instanceof Response) return r0;
+      const r1 = await a1(c, noopNext);
+      if (r1 instanceof Response) return r1;
+      const r2 = await a2(c, noopNext);
+      return r2 instanceof Response ? r2 : forwardToCouch(c, c.get("config"));
+    };
+  }
+  return async (c) => {
+    for (let i = 0; i < chain.length; i++) {
+      const result = await chain[i]!(c, noopNext);
       if (result instanceof Response) return result;
-      // Actor called next() → index advanced; or fell through without next.
-      if (index === current) index += 1;
     }
-    // Chain ended without Response — pipe.
     return forwardToCouch(c, c.get("config"));
   };
 }
 
 /** Mount a composed handler on the Hono app for the given method. */
-function mount(app: Hono<AppEnv>, method: HttpMethod, path: string, handler: Actor): void {
-  const h = async (c: Parameters<Actor>[0]) => {
-    const res = await handler(c, async () => {});
-    return res ?? forwardToCouch(c, c.get("config"));
-  };
+function mount(app: Hono<AppEnv>, method: HttpMethod, path: string, handler: RouteHandler): void {
   switch (method) {
     case "get":
-      app.get(path, h);
+      app.get(path, handler);
       break;
     case "post":
-      app.post(path, h);
+      app.post(path, handler);
       break;
     case "put":
-      app.put(path, h);
+      app.put(path, handler);
       break;
     case "delete":
-      app.delete(path, h);
+      app.delete(path, handler);
       break;
     case "head":
-      app.on("HEAD", path, h);
+      app.on("HEAD", path, handler);
       break;
     case "copy":
-      app.on("COPY", path, h);
+      app.on("COPY", path, handler);
       break;
   }
 }
